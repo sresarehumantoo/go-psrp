@@ -4,18 +4,15 @@ package powershell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/sresarehumantoo/go-psrp/hvsock"
-	"github.com/smnsjas/go-psrpcore/outofproc"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
@@ -36,9 +33,10 @@ type HvSocketBackend struct {
 	username   string
 	password   string
 	configName string
+	options    hvsock.Options
 
-	conn    net.Conn
-	adapter *outofproc.Adapter
+	adapter *hvOutOfProcAdapter
+	pool    *runspace.Pool
 	poolID  uuid.UUID
 
 	connected bool
@@ -56,6 +54,23 @@ func NewHvSocketBackend(vmID uuid.UUID, domain, username, password, configName s
 	}
 }
 
+// SetOptions configures authentication and packet timeouts before Connect.
+func (b *HvSocketBackend) SetOptions(opts hvsock.Options) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrPoolClosed
+	}
+	if b.connected {
+		return errors.New("hvsock: cannot change options while connected")
+	}
+	b.options = opts
+	return nil
+}
+
 func (b *HvSocketBackend) Connect(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -68,27 +83,14 @@ func (b *HvSocketBackend) Connect(ctx context.Context) error {
 	}
 
 	hvDebugf("Connecting to VM %s", b.vmID)
-	conn, err := hvsock.ConnectAndAuthenticate(ctx, b.vmID, b.domain, b.username, b.password, b.configName)
+	conn, err := hvsock.ConnectAndAuthenticateWithOptions(ctx, b.vmID, b.domain, b.username, b.password, b.configName, b.options)
 	if err != nil {
 		return fmt.Errorf("hvsock connect: %w", err)
 	}
 
-	// Wrap connection with debug logging if PSRP_DEBUG is set
-	if hvDebug {
-		conn = &debugConn{conn, "wire"}
-	}
-	b.conn = conn
-	hvDebugf("Connection established")
-
-	// Clear deadline for PSRP operations
-	_ = conn.SetDeadline(time.Time{})
-
-	// Create OutOfProc Adapter
-	hvDebugf("Creating OutOfProc transport and adapter (poolID=%s)", b.poolID)
-	transport := outofproc.NewTransportFromReadWriter(conn)
-	b.adapter = outofproc.NewAdapter(transport, b.poolID)
-	hvDebugf("Adapter created")
-
+	// The authentication stage clears its deadline before handing off the socket.
+	b.adapter = newHvOutOfProcAdapter(conn, b.options, maxHvPendingBytes)
+	hvDebugf("HvSocket adapter ready for pool %s", b.poolID)
 	b.connected = true
 	return nil
 }
@@ -96,6 +98,9 @@ func (b *HvSocketBackend) Connect(ctx context.Context) error {
 func (b *HvSocketBackend) Transport() io.ReadWriter {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.adapter == nil {
+		return nil
+	}
 	return b.adapter
 }
 
@@ -105,14 +110,29 @@ func (b *HvSocketBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 		b.mu.Unlock()
 		return fmt.Errorf("backend not connected")
 	}
+	adapter := b.adapter
 	b.mu.Unlock()
 
 	hvDebugf("Opening PSRP pool...")
 	err := pool.Open(ctx)
 	if err != nil {
-		hvDebugf("Pool.Open failed: %v", err)
-		return err
+		hvDebugf("PSRP pool startup failed")
+		b.mu.Lock()
+		if b.adapter == adapter {
+			b.connected = false
+			b.adapter = nil
+			b.pool = nil
+		}
+		b.mu.Unlock()
+		return errors.Join(err, adapter.Close())
 	}
+	b.mu.Lock()
+	if b.closed || !b.connected || b.adapter != adapter {
+		b.mu.Unlock()
+		return ErrPoolClosed
+	}
+	b.pool = pool
+	b.mu.Unlock()
 	hvDebugf("Pool.Open succeeded")
 	return nil
 }
@@ -125,27 +145,50 @@ func (b *HvSocketBackend) ShellID() string {
 // Reattach connects to an existing runspace pool on the VM.
 // shellID is ignored for HvSocket as the connection is defined by VMID/ConfigName.
 func (b *HvSocketBackend) Reattach(ctx context.Context, pool *runspace.Pool, _ string) error {
-	// 1. Establish socket connection if needed
+	// A lost HvSocket connection usually destroys the server-side session.
+	// Shut the old transport down and establish a new PSRP pool.
+	b.mu.Lock()
+	oldAdapter := b.adapter
+	b.connected = false
+	b.adapter = nil
+	b.pool = nil
+	b.mu.Unlock()
+	if oldAdapter != nil {
+		if err := oldAdapter.Close(); err != nil {
+			return fmt.Errorf("close previous socket: %w", err)
+		}
+	}
 	if err := b.Connect(ctx); err != nil {
 		return fmt.Errorf("connect socket: %w", err)
 	}
-
-	// 2. Perform PSRP Reconnection Handshake
-	// pool.Connect sends SESSION_CAPABILITY + CONNECT_RUNSPACEPOOL
-	// and waits for RUNSPACEPOOL_STATE=Opened.
-	hvDebugf("Performing PSRP reconnection handshake...")
-	if err := pool.Connect(ctx); err != nil {
-		return fmt.Errorf("pool connect: %w", err)
+	pool.SetTransport(b.Transport())
+	if err := b.Init(ctx, pool); err != nil {
+		return fmt.Errorf("pool open: %w", err)
 	}
-	hvDebugf("PSRP reconnection successful")
-
 	return nil
 }
 
-func (b *HvSocketBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline, payload string) (io.Reader, func(), error) {
-	// For HvSocket (OutOfProc), we don't need a separate transport per pipeline.
-	// The shared adapter handles all pipelines. Return nil for the transport.
-	return nil, func() {}, nil
+func (b *HvSocketBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline, _ string) (io.Reader, func(), error) {
+	b.mu.Lock()
+	adapter, pool := b.adapter, b.pool
+	b.mu.Unlock()
+	if adapter == nil || pool == nil {
+		return nil, nil, ErrPoolNotOpened
+	}
+	active := func() bool {
+		b.mu.Lock()
+		current := b.connected && !b.closed && b.adapter == adapter && b.pool == pool
+		b.mu.Unlock()
+		return current && pool.State() == runspace.StateOpened
+	}
+	// The adapter handles all output. The cleanup targets the original socket
+	// and pipeline, even when a later session has reconnected to the same VM.
+	cleanup := sync.OnceFunc(func() {
+		if err := adapter.stopFailedPipeline(ctx, p, active); err != nil && active() {
+			hvDebugf("Stop acknowledgment unavailable for pipeline %s", p.ID())
+		}
+	})
+	return nil, cleanup, nil
 }
 
 // SupportsPSRPKeepalive returns true for HvSocket.
@@ -154,106 +197,21 @@ func (b *HvSocketBackend) SupportsPSRPKeepalive() bool {
 	return true
 }
 
-func (b *HvSocketBackend) Close(ctx context.Context) error {
+func (b *HvSocketBackend) Close(_ context.Context) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
 	if b.closed {
+		b.mu.Unlock()
 		return nil
 	}
+	adapter := b.adapter
 	b.closed = true
+	b.connected = false
+	b.adapter = nil
+	b.pool = nil
+	b.mu.Unlock()
 
-	hvDebugf("=== Starting backend close sequence ===")
-
-	// Step 1: Close the adapter (sends protocol-level Close)
-	if b.adapter != nil {
-		hvDebugf("Step 1: Closing adapter...")
-		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-
-		done := make(chan struct{})
-		go func() {
-			b.adapter.Close()
-			close(done)
-		}()
-
-		select {
-		case <-done:
-			hvDebugf("Adapter closed successfully")
-		case <-closeCtx.Done():
-			hvDebugf("Adapter close timed out")
-		}
+	if adapter != nil {
+		return adapter.Close()
 	}
-
-	// Step 2: Close the socket connection
-	if b.conn != nil {
-		hvDebugf("Step 2: Closing socket...")
-
-		// Set deadline to prevent hanging
-		b.conn.SetDeadline(time.Now().Add(2 * time.Second))
-
-		if err := b.conn.Close(); err != nil {
-			hvDebugf("Socket close error (expected): %v", err)
-		}
-	}
-
-	// Step 3: Wait for guest to clean up
-	// The vmicvmsession service needs time to:
-	// - Terminate the PowerShell process
-	// - Release the HvSocket endpoint binding
-	// - Clean up internal state
-	hvDebugf("Step 3: Waiting for guest cleanup (1.5s)...")
-	time.Sleep(1500 * time.Millisecond)
-
-	hvDebugf("=== Backend close sequence complete ===")
 	return nil
-}
-
-// debugConn wraps a net.Conn with read/write logging
-type debugConn struct {
-	net.Conn
-	prefix string
-}
-
-func (c *debugConn) Read(p []byte) (n int, err error) {
-	hvDebugf("[%s] READ waiting...", c.prefix)
-	n, err = c.Conn.Read(p)
-	if n > 0 {
-		data := p[:n]
-		if len(data) > 200 {
-			hvDebugf("[%s] READ %d bytes: %s... (truncated)", c.prefix, n, string(data[:200]))
-		} else {
-			hvDebugf("[%s] READ %d bytes: %s", c.prefix, n, string(data))
-		}
-	}
-	if err != nil {
-		msg := err.Error()
-		// Filter out expected errors during close
-		if err == io.EOF ||
-			msg == "nop" ||
-			strings.Contains(msg, "closed network connection") ||
-			strings.Contains(msg, "connection was aborted") ||
-			strings.Contains(msg, "connection reset") {
-			hvDebugf("[%s] READ closed (expected)", c.prefix)
-		} else {
-			hvDebugf("[%s] READ error: %v", c.prefix, err)
-		}
-	}
-	return n, err
-}
-
-func (c *debugConn) Write(p []byte) (n int, err error) {
-	n, err = c.Conn.Write(p)
-	if n > 0 {
-		data := p[:n]
-		if len(data) > 200 {
-			hvDebugf("[%s] WRITE %d bytes: %s... (truncated)", c.prefix, n, string(data[:200]))
-		} else {
-			hvDebugf("[%s] WRITE %d bytes: %s", c.prefix, n, string(data))
-		}
-	}
-	if err != nil {
-		hvDebugf("[%s] WRITE error: %v", c.prefix, err)
-	}
-	return n, err
 }

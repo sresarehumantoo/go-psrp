@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -24,7 +23,6 @@ type poolSemaphore struct {
 	queueSize int32 // atomic
 	maxQueue  int
 	timeout   time.Duration
-	mu        sync.RWMutex
 }
 
 // newPoolSemaphore creates a new semaphore with the given limits.
@@ -72,8 +70,6 @@ func (ps *poolSemaphore) Acquire(ctx context.Context) error {
 	}
 
 	// Use a timer for the acquire timeout
-	// Note: We don't defer timer.Stop() efficiently here if we exit early via semaphore,
-	// but for simplicity it's acceptable. For high-perf, we might optimize.
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 

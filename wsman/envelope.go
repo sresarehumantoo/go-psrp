@@ -4,6 +4,8 @@ import (
 	"encoding/xml"
 )
 
+const xmlTrue = "true"
+
 // Envelope represents a SOAP 1.2 envelope for WS-Management messages.
 type Envelope struct {
 	XMLName xml.Name `xml:"s:Envelope"`
@@ -35,6 +37,10 @@ type Header struct {
 	Locale           *Locale                `xml:"w:Locale,omitempty"`
 	DataLocale       *DataLocale            `xml:"p:DataLocale,omitempty"`
 	SessionID        string                 `xml:"p:SessionId,omitempty"`
+
+	// Subscription manager reference headers, when supplied by the server.
+	EventIdentifier string `xml:"http://schemas.xmlsoap.org/ws/2004/08/eventing Identifier,omitempty"`
+	WSManIdentifier string `xml:"w:Identifier,omitempty"`
 
 	// Shell-specific headers
 	SelectorSet *SelectorSet `xml:"w:SelectorSet,omitempty"`
@@ -120,7 +126,7 @@ func NewEnvelope() *Envelope {
 // WithAction sets the WS-Addressing Action header.
 func (e *Envelope) WithAction(action string) *Envelope {
 	e.Header.Action = &ActionHeader{
-		MustUnderstand: "true",
+		MustUnderstand: xmlTrue,
 		Value:          action,
 	}
 	return e
@@ -142,7 +148,7 @@ func (e *Envelope) WithMessageID(messageID string) *Envelope {
 func (e *Envelope) WithReplyTo(address string) *Envelope {
 	e.Header.ReplyTo = &ReplyTo{
 		Address: &AddressHeader{
-			MustUnderstand: "true",
+			MustUnderstand: xmlTrue,
 			Value:          address,
 		},
 	}
@@ -152,7 +158,7 @@ func (e *Envelope) WithReplyTo(address string) *Envelope {
 // WithResourceURI sets the WS-Management ResourceURI header.
 func (e *Envelope) WithResourceURI(uri string) *Envelope {
 	e.Header.ResourceURI = &ResourceURIHeader{
-		MustUnderstand: "true",
+		MustUnderstand: xmlTrue,
 		Value:          uri,
 	}
 	return e
@@ -161,7 +167,7 @@ func (e *Envelope) WithResourceURI(uri string) *Envelope {
 // WithMaxEnvelopeSize sets the WS-Management MaxEnvelopeSize header.
 func (e *Envelope) WithMaxEnvelopeSize(size int) *Envelope {
 	e.Header.MaxEnvelopeSize = &MaxEnvelopeSizeHeader{
-		MustUnderstand: "true",
+		MustUnderstand: xmlTrue,
 		Value:          size,
 	}
 	return e
@@ -194,7 +200,7 @@ func (e *Envelope) WithSelector(name, value string) *Envelope {
 func (e *Envelope) WithOption(name, value string) *Envelope {
 	if e.Header.OptionSet == nil {
 		e.Header.OptionSet = &OptionSet{
-			MustUnderstand: "true",
+			MustUnderstand: xmlTrue,
 		}
 	}
 	e.Header.OptionSet.Options = append(e.Header.OptionSet.Options,
@@ -206,11 +212,11 @@ func (e *Envelope) WithOption(name, value string) *Envelope {
 func (e *Envelope) WithOptionMustComply(name, value string) *Envelope {
 	if e.Header.OptionSet == nil {
 		e.Header.OptionSet = &OptionSet{
-			MustUnderstand: "true",
+			MustUnderstand: xmlTrue,
 		}
 	}
 	e.Header.OptionSet.Options = append(e.Header.OptionSet.Options,
-		Option{MustComply: "true", Name: name, Value: value})
+		Option{MustComply: xmlTrue, Name: name, Value: value})
 	return e
 }
 
