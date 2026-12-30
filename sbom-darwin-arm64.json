@@ -196,7 +196,7 @@
         "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
         "pkg:golang/golang.org/x/term@v0.49.0?type=module"
       ],
-      "ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client"
+      "ref": "pkg:golang/github.com/sresarehumantoo/go-psrp@0.0.0?type=module#cmd/psrp-client"
     },
     {
       "ref": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module"
@@ -257,14 +257,14 @@
   ],
   "metadata": {
     "component": {
-      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client",
+      "bom-ref": "pkg:golang/github.com/sresarehumantoo/go-psrp@0.0.0?type=module#cmd/psrp-client",
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/smnsjas/go-psrp"
+          "url": "https://github.com/sresarehumantoo/go-psrp"
         }
       ],
-      "name": "github.com/smnsjas/go-psrp",
+      "name": "github.com/sresarehumantoo/go-psrp",
       "properties": [
         {
           "name": "cdx:gomod:build:env:CGO_ENABLED",
@@ -283,7 +283,7 @@
           "value": "go1.27.5"
         }
       ],
-      "purl": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?goarch=arm64&goos=darwin&type=module#cmd/psrp-client",
+      "purl": "pkg:golang/github.com/sresarehumantoo/go-psrp@0.0.0?goarch=arm64&goos=darwin&type=module#cmd/psrp-client",
       "type": "application",
       "version": "0.0.0"
     },
