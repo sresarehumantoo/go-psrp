@@ -31,6 +31,21 @@ type SecurityProvider interface {
 	// Complete returns true if the security context has been successfully established.
 	Complete() bool
 
+	// Wrap encrypts/signs data for secure transmission over HTTP.
+	// This is ONLY used for HTTP transport (not HTTPS/TLS).
+	// HTTPS providers should return an error.
+	Wrap(data []byte) ([]byte, error)
+
+	// Unwrap decrypts/verifies data received from HTTP transport.
+	// This is ONLY used for HTTP transport (not HTTPS/TLS).
+	// HTTPS providers should return an error.
+	Unwrap(data []byte) ([]byte, error)
+
+	// ProcessResponse processes the final mutual authentication token (AP-REP) from the server.
+	// This is critical for pure Kerberos to establish the complete security context (session key).
+	// Should be called when the server returns a 200 OK with a WWW-Authenticate header.
+	ProcessResponse(ctx context.Context, authHeader string) error
+
 	// Close releases any resources associated with the context (e.g. handles).
 	Close() error
 }

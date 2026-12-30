@@ -1,85 +1,64 @@
 package wsman
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"os"
-	"strconv"
+	"maps"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/sresarehumantoo/go-psrp/wsman/transport"
 )
 
-// operationTimeout picks a WS-Management OperationTimeout (the ISO-8601 duration
-// the server may hold a long-poll before replying w:TimedOut) that is guaranteed
-// to elapse — and let the server send that reply — *before* the caller's context
-// deadline. (Fork patch.)
-//
-// This matters because the sealing transport sets the socket read deadline to
-// the request context's deadline. A Receive advertises an OperationTimeout so
-// the server holds the poll waiting for output; if that server-side hold is >=
-// the client deadline, the socket read fires before the server replies, the
-// transport treats the timeout as a dead connection, tears it down and re-dials
-// a fresh WSMan session — which corrupts stateful PSRP and cascades into faults.
-// Capping the operation timeout under the deadline (minus a margin for the reply
-// plus network RTT) keeps a legitimately-held poll from killing the connection.
-// With no deadline, the default is used unchanged.
-func operationTimeout(ctx context.Context, def time.Duration) string {
-	d := def
-	if dl, ok := ctx.Deadline(); ok {
-		const margin = 3 * time.Second
-		if budget := time.Until(dl) - margin; budget < d {
-			d = budget
-		}
-	}
-	if d < time.Second {
-		d = time.Second
-	}
-	return fmt.Sprintf("PT%dS", int(d/time.Second))
-}
-
-// defaultReceivePoll is how long the server may hold a Receive long-poll when
-// the caller sets no deadline. (Fork patch.)
-//
-// It is the dominant term in Ctrl-C latency: the terminate Signal must run on
-// the same single connection the running command's Receive holds (WinRM locks a
-// shell to its owning client), so cancelling waits out whatever is left of the
-// in-flight poll — uniformly distributed over [0, this]. Lowering it cuts cancel
-// latency proportionally and costs one extra sealed round-trip per interval.
-//
-// Measured against a live box (HTB Forest, NTLM+seal), Ctrl-C to usable prompt:
-//
-//	5s ⇒ 2.49s median / 4.53s max, 0.23 Receive/s (10 KiB per 30s command)
-//	2s ⇒ 1.64s median / 4.31s max, ~0.5 Receive/s
-//	1s ⇒ 0.66s median / 1.36s max, 1.00 Receive/s (44 KiB per 30s command)
-//
-// 1s is the default: the polls only run *while a command is running* (an idle
-// shell makes no requests at all), so the extra ~1.5 KiB/s is paid precisely on
-// the long commands where a fast cancel matters. Operators who would rather be
-// quieter on the wire than responsive can raise it.
-//
-// WSMANCER_POLL_SECONDS overrides it (whole seconds; the WSMan duration format
-// used here has 1s granularity, which is also the floor in operationTimeout).
-func defaultReceivePoll() time.Duration {
-	if s := os.Getenv("WSMANCER_POLL_SECONDS"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return time.Second
-}
-
 // Client is a WSMan client for communicating with WinRM endpoints.
 type Client struct {
 	endpoint  string
 	transport *transport.HTTPTransport
+	options   RequestOptions
+	sessionMu sync.RWMutex
 	sessionID string
+
+	// MaxSendSize is the maximum estimated SOAP body size (bytes)
+	// for a single Send request. When SendMulti accumulates streams
+	// exceeding this limit, it flushes intermediate batches.
+	// Zero means use DefaultMaxSendSize.
+	MaxSendSize int
+
+	// MaxStreamsPerSend is the maximum number of <rsp:Stream> elements
+	// per Send request. Prevents overloading the server-side provider.
+	// Zero means use DefaultMaxStreamsPerSend.
+	MaxStreamsPerSend int
 }
+
+// DefaultMaxSendSize is 450KB, leaving headroom within WinRM's
+// default 500KB MaxEnvelopeSizekb for SOAP headers (~2KB).
+const DefaultMaxSendSize = 450 * 1024
+
+// DefaultMaxStreamsPerSend caps the number of <rsp:Stream> elements
+// per Send request. WinRM providers can crash (error 1726) when
+// receiving too many streams in a single POST, even if the envelope
+// size is within limits. 100 is empirically safe.
+const DefaultMaxStreamsPerSend = 100
+
+// streamOverhead is the estimated XML wrapper bytes per <rsp:Stream>
+// element (tag names, attributes, CommandId UUID, whitespace).
+const streamOverhead = 150
+
+const (
+	shellStreamStdout      = "stdout"
+	shellStreamStderr      = "stderr"
+	winRSOutputStreams     = shellStreamStdout + " " + shellStreamStderr
+	connectResponseElement = "ConnectResponse"
+)
 
 // NewClient creates a new WSMan client.
 func NewClient(endpoint string, tr *transport.HTTPTransport) *Client {
@@ -90,9 +69,23 @@ func NewClient(endpoint string, tr *transport.HTTPTransport) *Client {
 	}
 }
 
-// SetSessionID sets the WS-Management SessionId for the client.
+// SetTransport sets the HTTP transport (useful for testing/mocking).
+func (c *Client) SetTransport(tr *transport.HTTPTransport) {
+	c.transport = tr
+}
+
+// SetSessionID sets the WSMan session ID for the client.
 func (c *Client) SetSessionID(sessionID string) {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
 	c.sessionID = sessionID
+}
+
+// SessionID returns the session identifier used for new requests.
+func (c *Client) SessionID() string {
+	c.sessionMu.RLock()
+	defer c.sessionMu.RUnlock()
+	return c.sessionID
 }
 
 // ReceiveResult contains the result of a Receive operation.
@@ -104,100 +97,108 @@ type ReceiveResult struct {
 	Done         bool
 }
 
-// Create creates a new shell (RunspacePool) and returns the shell ID.
-// For PowerShell remoting, creationXml should contain base64-encoded PSRP fragments
-// (SessionCapability + InitRunspacePool messages).
-// Create creates a new shell (RunspacePool) and returns the EndpointReference.
-// For PowerShell remoting, creationXml should contain base64-encoded PSRP fragments
-// (SessionCapability + InitRunspacePool messages).
+// Create creates a new shell and returns its endpoint reference.
+// For PowerShell remoting, creationXML carries the base64-encoded PSRP handshake.
 func (c *Client) Create(ctx context.Context, options map[string]string, creationXML string) (*EndpointReference, error) {
-	env := NewEnvelope().
-		WithAction(ActionCreate).
-		WithTo(c.endpoint).
-		WithResourceURI(ResourceURIPowerShell).
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S").
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
+	resourceURI := options["ResourceURI"]
+	if resourceURI == "" {
+		resourceURI = ResourceURIPowerShell
+	}
+	return c.create(ctx, resourceURI, options, creationXML, "", nil)
+}
+
+// CreateWinRSShell creates a text-based WinRS shell with shell-local settings.
+func (c *Client) CreateWinRSShell(ctx context.Context, options map[string]string, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
+	return c.create(ctx, ResourceURIWinRS, options, "", workingDirectory, environment)
+}
+
+func (c *Client) create(ctx context.Context, resourceURI string, options map[string]string, creationXML, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
+	env := c.newRequest(ActionCreate).
+		WithResourceURI(resourceURI).
+		WithMaxEnvelopeSize(512000).
 		WithShellNamespace()
 
-	// Add shell options
-	idleTimeout := "PT30M" // default
-	for name, value := range options {
-		if name == "protocolversion" {
+	idleTimeout := "PT30M"
+	for _, name := range slices.Sorted(maps.Keys(options)) {
+		value := options[name]
+		switch name {
+		case "ResourceURI":
+		case "protocolversion":
 			env.WithOptionMustComply(name, value)
-		} else if name == "IdleTimeout" {
+		case "IdleTimeout":
 			idleTimeout = value
-			// Do not add as a header option, handled in body
-		} else {
+		default:
 			env.WithOption(name, value)
 		}
 	}
 
-	// Build shell body with optional creationXml for PSRP
-	// Generate client-side ShellId as base suggestion
-	shellID := strings.ToUpper(uuid.New().String())
-	var shellBody string
-	if creationXML != "" {
-		shellBody = `<rsp:Shell ShellId="` + shellID + `" xmlns:rsp="` + NsShell + `">
-  <rsp:InputStreams>stdin pr</rsp:InputStreams>
-  <rsp:OutputStreams>stdout</rsp:OutputStreams>
-  <rsp:IdleTimeOut>` + idleTimeout + `</rsp:IdleTimeOut>
-  <creationXml xmlns="http://schemas.microsoft.com/powershell">` + creationXML + `</creationXml>
-</rsp:Shell>`
-	} else {
-		// Basic WinRS shell
-		shellBody = `<rsp:Shell ShellId="` + shellID + `" xmlns:rsp="` + NsShell + `">
-  <rsp:InputStreams>stdin pr</rsp:InputStreams>
-  <rsp:OutputStreams>stdout</rsp:OutputStreams>
-  <rsp:IdleTimeOut>` + idleTimeout + `</rsp:IdleTimeOut>
-</rsp:Shell>`
+	type variable struct {
+		Name  string `xml:"Name,attr"`
+		Value string `xml:",chardata"`
 	}
-	env.WithBody([]byte(shellBody))
-
-	respBody, err := c.sendEnvelope(ctx, env)
+	type environmentVariables struct {
+		Variables []variable `xml:"rsp:Variable"`
+	}
+	payload := struct {
+		XMLName          xml.Name              `xml:"rsp:Shell"`
+		ShellID          string                `xml:"ShellId,attr"`
+		Environment      *environmentVariables `xml:"rsp:Environment,omitempty"`
+		WorkingDirectory string                `xml:"rsp:WorkingDirectory,omitempty"`
+		IdleTimeout      string                `xml:"rsp:IdleTimeOut"`
+		InputStreams     string                `xml:"rsp:InputStreams"`
+		OutputStreams    string                `xml:"rsp:OutputStreams"`
+		CreationXML      string                `xml:"http://schemas.microsoft.com/powershell creationXml,omitempty"`
+	}{
+		ShellID:          strings.ToUpper(uuid.New().String()),
+		WorkingDirectory: workingDirectory,
+		IdleTimeout:      idleTimeout,
+		InputStreams:     "stdin pr",
+		OutputStreams:    shellStreamStdout,
+		CreationXML:      creationXML,
+	}
+	if resourceURI == ResourceURIWinRS {
+		payload.InputStreams = "stdin"
+		payload.OutputStreams = winRSOutputStreams
+	}
+	// Encode Environment only when variables are present.
+	if len(environment) > 0 {
+		payload.Environment = &environmentVariables{Variables: make([]variable, 0, len(environment))}
+		for _, name := range slices.Sorted(maps.Keys(environment)) {
+			payload.Environment.Variables = append(payload.Environment.Variables, variable{Name: name, Value: environment[name]})
+		}
+	}
+	body, err := xml.Marshal(payload)
 	if err != nil {
+		return nil, fmt.Errorf("encode shell creation body: %w", err)
+	}
+
+	var resp createResponse
+	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Local: "ResourceCreated"}, &resp); err != nil {
 		return nil, fmt.Errorf("create shell: %w", err)
 	}
-
-	// Parse CreateResponse to get the authoritative Endpoint Reference
-	var resp createResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		return nil, fmt.Errorf("parse create response: %w", err)
-	}
-
 	epr := &EndpointReference{
-		Address:     resp.Body.ResourceCreated.Address,
-		ResourceURI: resp.Body.ResourceCreated.ReferenceParameters.ResourceURI,
-		Selectors:   resp.Body.ResourceCreated.ReferenceParameters.SelectorSet.Selectors,
+		Address:     resp.Address,
+		ResourceURI: resp.ReferenceParameters.ResourceURI,
+		Selectors:   resp.ReferenceParameters.SelectorSet.Selectors,
 	}
 
-	// If ResourceURI is empty in response, use the default
 	if epr.ResourceURI == "" {
-		epr.ResourceURI = ResourceURIPowerShell
+		epr.ResourceURI = resourceURI
 	}
-	// If Address is empty, use current endpoint (sanity check)
-	// (Address in response is often just the path or full URL)
+	if epr.Address == "" {
+		epr.Address = c.endpoint
+	}
 
 	return epr, nil
 }
 
 // Command creates a new command (Pipeline) in the shell and returns the command ID.
+// For PSRP: commandID is a GUID, arguments is empty (PSRP doesn't use them).
+// For WinRS: commandID is the executable, arguments are the command-line args.
 func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID, arguments string) (string, error) {
-	env := NewEnvelope().
-		WithAction(ActionCommand).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionCommand).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S").
+		WithMaxEnvelopeSize(512000).
 		WithShellNamespace()
 
 	// Add all selectors
@@ -205,56 +206,38 @@ func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID,
 		env.WithSelector(s.Name, s.Value)
 	}
 
-	// Build CommandLine with optional CommandId attribute
-	var commandLine []byte
-	if commandID != "" {
-		commandLine = []byte(`<rsp:CommandLine CommandId="` + commandID + `" xmlns:rsp="` + NsShell + `">
-  <rsp:Command></rsp:Command>
-`)
-	} else {
-		commandLine = []byte(`<rsp:CommandLine xmlns:rsp="` + NsShell + `">
-  <rsp:Command></rsp:Command>
-`)
+	payload := struct {
+		XMLName   xml.Name `xml:"rsp:CommandLine"`
+		CommandID string   `xml:"CommandId,attr,omitempty"`
+		Command   string   `xml:"rsp:Command"`
+		Arguments string   `xml:"rsp:Arguments,omitempty"`
+	}{CommandID: commandID, Arguments: arguments}
+	if epr.ResourceURI == ResourceURIWinRS {
+		payload.CommandID = strings.ToUpper(uuid.New().String())
+		payload.Command = commandID
 	}
-
-	if arguments != "" {
-		commandLine = append(commandLine, []byte(`  <rsp:Arguments>`+arguments+`</rsp:Arguments>
-`)...)
-	}
-
-	commandLine = append(commandLine, []byte(`</rsp:CommandLine>
-`)...)
-
-	env.WithBody(commandLine)
-
-	respBody, err := c.sendEnvelope(ctx, env)
+	body, err := xml.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("create command: %w", err)
+		return "", fmt.Errorf("encode command: %w", err)
 	}
 
 	var resp commandResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		return "", fmt.Errorf("parse command response: %w", err)
+	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Space: NsShell, Local: "CommandResponse"}, &resp); err != nil {
+		return "", fmt.Errorf("create command: %w", err)
 	}
-
-	return resp.Body.CommandResponse.CommandID, nil
+	if !ValidCommandID(resp.CommandID) {
+		return "", errors.New("command response is missing a valid command ID")
+	}
+	return resp.CommandID, nil
 }
 
 // Send sends data to a command's input stream.
 func (c *Client) Send(ctx context.Context, epr *EndpointReference, commandID, stream string, data []byte) error {
 	encoded := base64.StdEncoding.EncodeToString(data)
 
-	env := NewEnvelope().
-		WithAction(ActionSend).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSend).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S").
-		WithSessionID(c.sessionID).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
+		WithMaxEnvelopeSize(512000).
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -262,8 +245,9 @@ func (c *Client) Send(ctx context.Context, epr *EndpointReference, commandID, st
 	}
 
 	var streamNode string
+	stream = xmlText(stream)
 	if commandID != "" {
-		streamNode = `<rsp:Stream Name="` + stream + `" CommandId="` + commandID + `">` + encoded + `</rsp:Stream>`
+		streamNode = `<rsp:Stream Name="` + stream + `" CommandId="` + xmlText(commandID) + `">` + encoded + `</rsp:Stream>`
 	} else {
 		streamNode = `<rsp:Stream Name="` + stream + `">` + encoded + `</rsp:Stream>`
 	}
@@ -280,27 +264,128 @@ func (c *Client) Send(ctx context.Context, epr *EndpointReference, commandID, st
 	return nil
 }
 
+// SendMulti sends multiple data slices to a command's input stream.
+// Each slice becomes a separate <rsp:Stream> element. Slices are
+// automatically chunked into multiple HTTP requests if the estimated
+// envelope size would exceed MaxSendSize (default 450KB).
+//
+// If dataSlices is empty, this is a no-op. If it contains one element,
+// this behaves identically to Send.
+func (c *Client) SendMulti(ctx context.Context, epr *EndpointReference,
+	commandID, stream string, dataSlices [][]byte) error {
+
+	if len(dataSlices) == 0 {
+		return nil
+	}
+
+	// Fast path: single slice delegates to Send
+	if len(dataSlices) == 1 {
+		return c.Send(ctx, epr, commandID, stream, dataSlices[0])
+	}
+
+	maxBody := c.MaxSendSize
+	if maxBody <= 0 {
+		maxBody = DefaultMaxSendSize
+	}
+
+	maxStreams := c.MaxStreamsPerSend
+	if maxStreams <= 0 {
+		maxStreams = DefaultMaxStreamsPerSend
+	}
+
+	// sendWrapOverhead accounts for the <rsp:Send> open/close tags.
+	const sendWrapOverhead = 100
+
+	var batch [][]byte
+	// Pre-allocate batch capacity to avoid resizing
+	batchCap := len(dataSlices)
+	if maxStreams < batchCap {
+		batchCap = maxStreams
+	}
+	batch = make([][]byte, 0, batchCap)
+	batchSize := sendWrapOverhead
+
+	for _, data := range dataSlices {
+		encodedLen := base64.StdEncoding.EncodedLen(len(data))
+		streamSize := encodedLen + streamOverhead
+
+		// Flush if adding this stream would exceed size or count limits.
+		// Always allow at least one stream per batch to avoid infinite loops
+		// when a single fragment exceeds the size limit.
+		if (batchSize+streamSize > maxBody || len(batch) >= maxStreams) && len(batch) > 0 {
+			if err := c.sendStreamBatch(ctx, epr, commandID, stream, batch, batchSize); err != nil {
+				return err
+			}
+			batch = batch[:0]
+			batchSize = sendWrapOverhead
+		}
+
+		batch = append(batch, data)
+		batchSize += streamSize
+	}
+
+	// Send remaining
+	if len(batch) > 0 {
+		return c.sendStreamBatch(ctx, epr, commandID, stream, batch, batchSize)
+	}
+
+	return nil
+}
+
+// sendStreamBatch constructs and sends a single SOAP envelope containing
+// multiple <rsp:Stream> elements. estimatedSize hints at pre-allocation.
+func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
+	commandID, stream string, dataSlices [][]byte, estimatedSize int) error {
+
+	// Check context before doing work.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	env := c.newRequest(ActionSend).
+		WithResourceURI(epr.ResourceURI).
+		WithMaxEnvelopeSize(512000).
+		WithShellNamespace()
+
+	for _, s := range epr.Selectors {
+		env.WithSelector(s.Name, s.Value)
+	}
+
+	var body strings.Builder
+	body.Grow(estimatedSize) // Pre-allocate estimated capacity
+	body.WriteString(`<rsp:Send xmlns:rsp="` + NsShell + `">`)
+	stream = xmlText(stream)
+	commandID = xmlText(commandID)
+	for _, data := range dataSlices {
+		encoded := base64.StdEncoding.EncodeToString(data)
+		body.WriteString("\n  ")
+		if commandID != "" {
+			body.WriteString(`<rsp:Stream Name="` + stream + `" CommandId="` + commandID + `">`)
+		} else {
+			body.WriteString(`<rsp:Stream Name="` + stream + `">`)
+		}
+		body.WriteString(encoded)
+		body.WriteString(`</rsp:Stream>`)
+	}
+	body.WriteString("\n</rsp:Send>")
+
+	env.WithBody([]byte(body.String()))
+
+	_, err := c.sendEnvelope(ctx, env)
+	if err != nil {
+		return fmt.Errorf("send multi: %w", err)
+	}
+
+	return nil
+}
+
 // Receive retrieves output from a command's output streams.
 func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
-	env := NewEnvelope().
-		WithAction(ActionReceive).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionReceive).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithMaxEnvelopeSize(153600).
-		// Fork patch: adapt the poll length to the caller's deadline so the server
-		// replies before our socket deadline fires (see operationTimeout). The
-		// default (defaultReceivePoll) also bounds how long the single connection
-		// is held per poll, so StopPipelines' terminate — which must run on this
-		// same connection, since WinRM locks the shell to its owning client — wins
-		// the connection mutex quickly instead of being starved by a long-held
-		// Receive. That bounds Ctrl-C latency (~one poll) and keeps it well inside
-		// the shell's stop timeout.
-		WithOperationTimeout(operationTimeout(ctx, defaultReceivePoll())).
-		WithSessionID(c.sessionID).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
+		WithMaxEnvelopeSize(512000).
 		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True").
 		WithShellNamespace()
 
@@ -308,79 +393,74 @@ func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID 
 		env.WithSelector(s.Name, s.Value)
 	}
 
-	// Match pypsrp format: CommandId IS required on DesiredStream IF it's a command receive
-	var streamNode string
-	if commandID != "" {
-		streamNode = `<rsp:DesiredStream CommandId="` + commandID + `">stdout</rsp:DesiredStream>`
-	} else {
-		streamNode = `<rsp:DesiredStream>stdout</rsp:DesiredStream>`
+	streamNames := shellStreamStdout
+	if epr.ResourceURI == ResourceURIWinRS {
+		streamNames = winRSOutputStreams
+	}
+	payload := struct {
+		XMLName xml.Name `xml:"rsp:Receive"`
+		Desired struct {
+			CommandID string `xml:"CommandId,attr,omitempty"`
+			Names     string `xml:",chardata"`
+		} `xml:"rsp:DesiredStream"`
+	}{}
+	payload.Desired.CommandID = commandID
+	payload.Desired.Names = streamNames
+	body, err := xml.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode receive: %w", err)
 	}
 
-	body := []byte(`<rsp:Receive xmlns:rsp="` + NsShell + `">
-  ` + streamNode + `
-</rsp:Receive>`)
-
-	respBody, err := c.sendEnvelope(ctx, env.WithBody(body))
-	if err != nil {
-		// If the operation timed out, it just means no data was available.
-		// We should return an empty result so the caller can poll again.
-		if strings.Contains(err.Error(), "w:TimedOut") || strings.Contains(err.Error(), "OperationTimeout") {
+	var resp receiveResponse
+	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Local: "ReceiveResponse"}, &resp); err != nil {
+		var fault *Fault
+		if errors.As(err, &fault) && fault.IsTimeout() {
 			return &ReceiveResult{}, nil
 		}
 		return nil, fmt.Errorf("receive: %w", err)
 	}
 
-	var resp receiveResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		return nil, fmt.Errorf("parse receive response: %w", err)
-	}
-
-	result := &ReceiveResult{}
-
-	// Decode streams
-	for _, stream := range resp.Body.ReceiveResponse.Streams {
+	result := &ReceiveResult{CommandState: resp.CommandState.State}
+	var decodeErrors []error
+	for _, stream := range resp.Streams {
 		decoded, err := base64.StdEncoding.DecodeString(stream.Content)
 		if err != nil {
-			continue // Skip invalid base64
+			streamCommandID := stream.CommandID
+			if streamCommandID == "" {
+				streamCommandID = commandID
+			}
+			decodeErrors = append(decodeErrors, &StreamDecodeError{
+				Stream: stream.Name, CommandID: streamCommandID, Err: err,
+			})
+			continue
 		}
-
 		switch stream.Name {
-		case "stdout":
+		case shellStreamStdout:
 			result.Stdout = append(result.Stdout, decoded...)
-		case "stderr":
+		case shellStreamStderr:
 			result.Stderr = append(result.Stderr, decoded...)
 		}
 	}
 
-	// Check command state
-	result.CommandState = resp.Body.ReceiveResponse.CommandState.State
-	if resp.Body.ReceiveResponse.CommandState.ExitCode != nil {
-		result.ExitCode = *resp.Body.ReceiveResponse.CommandState.ExitCode
+	if resp.CommandState.ExitCode != nil {
+		result.ExitCode = *resp.CommandState.ExitCode
 		result.Done = true
 	}
-
-	return result, nil
+	return result, errors.Join(decodeErrors...)
 }
 
 // Signal sends a signal to a command.
 func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, code string) error {
-	env := NewEnvelope().
-		WithAction(ActionSignal).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSignal).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
 		env.WithSelector(s.Name, s.Value)
 	}
 
-	env.WithBody([]byte(`<rsp:Signal xmlns:rsp="` + NsShell + `" CommandId="` + commandID + `">
-  <rsp:Code>` + code + `</rsp:Code>
+	env.WithBody([]byte(`<rsp:Signal xmlns:rsp="` + NsShell + `" CommandId="` + xmlText(commandID) + `">
+  <rsp:Code>` + xmlText(code) + `</rsp:Code>
 </rsp:Signal>`))
 
 	_, err := c.sendEnvelope(ctx, env)
@@ -393,13 +473,8 @@ func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, 
 
 // Delete deletes a shell.
 func (c *Client) Delete(ctx context.Context, epr *EndpointReference) error {
-	env := NewEnvelope().
-		WithAction(ActionDelete).
-		WithTo(c.endpoint).
-		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + uuid.New().String()).
-		WithSessionID(c.sessionID).
-		WithReplyTo(AddressAnonymous)
+	env := c.newRequest(ActionDelete).
+		WithResourceURI(epr.ResourceURI)
 
 	for _, s := range epr.Selectors {
 		env.WithSelector(s.Name, s.Value)
@@ -415,158 +490,105 @@ func (c *Client) Delete(ctx context.Context, epr *EndpointReference) error {
 
 // sendEnvelope marshals and sends a SOAP envelope, returning the response body.
 func (c *Client) sendEnvelope(ctx context.Context, env *Envelope) ([]byte, error) {
+	return c.exchangeEnvelope(ctx, env, xml.Name{}, nil)
+}
+
+func (c *Client) receiveEnvelope(ctx context.Context, env *Envelope, expected xml.Name, out any) error {
+	_, err := c.exchangeEnvelope(ctx, env, expected, out)
+	return err
+}
+
+func (c *Client) exchangeEnvelope(ctx context.Context, env *Envelope, expected xml.Name, out any) ([]byte, error) {
 	body, err := env.Marshal()
 	if err != nil {
 		return nil, fmt.Errorf("marshal envelope: %w", err)
 	}
-
-	respBody, err := c.transport.Post(ctx, c.endpoint, body)
-	if err != nil {
+	if limit := env.Header.MaxEnvelopeSize; limit != nil && len(body) > limit.Value {
+		return nil, fmt.Errorf("SOAP envelope size %d exceeds %d bytes", len(body), limit.Value)
+	}
+	respBody, postErr := c.transport.Post(ctx, c.endpoint, body)
+	if err := checkSOAPResponse(respBody, postErr, expected, out); err != nil {
 		return nil, err
 	}
-
-	// Fork patch: correlate the response to the request before believing a word
-	// of it. See checkRelatesTo — this is the only freshness check in the stack,
-	// because the Kerberos sealing layer has none available to it.
-	if err := checkRelatesTo(env.Header.MessageID, respBody); err != nil {
-		return nil, err
-	}
-
-	// Check for SOAP Fault even in successful HTTP responses
-	if err := CheckFault(respBody); err != nil {
-		return nil, fmt.Errorf("wsman: %w", err)
-	}
-
 	return respBody, nil
 }
 
-// ErrUncorrelatedResponse is a response whose WS-Addressing RelatesTo does not
-// echo the MessageID of the request it is supposed to answer.
-var ErrUncorrelatedResponse = errors.New("wsman: response does not correlate to the request")
-
-// relatesToEnvelope extracts just the correlator. Bare local names, matching
-// the other response structs here: encoding/xml matches on local name, so this
-// is namespace-prefix agnostic (responses use a:RelatesTo).
-type relatesToEnvelope struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Header  struct {
-		RelatesTo string `xml:"RelatesTo"`
-	} `xml:"Header"`
-}
-
-// checkRelatesTo verifies a response answers the request that was just sent.
-//
-// Fork patch. This is the stack's only replay/substitution defence. Message
-// sealing gives confidentiality and (with the integrity checks in
-// internal/auth/*) authenticity, but neither mechanism provides freshness for
-// Kerberos: the acceptor's GSS sequence number is measured to be constant zero
-// on both etypes, so there is no counter to compare — see
-// docs/verification.md. WS-Addressing is where the correlator actually lives:
-// every request carries a random MessageID and the server echoes it as
-// RelatesTo, so an attacker replaying a previously captured (and perfectly
-// valid) sealed response is caught here and nowhere else.
-//
-// A missing RelatesTo is a failure, not a skip. Treating absence as "nothing to
-// check" would hand an in-path attacker the bypass — strip the header and the
-// check evaporates.
-//
-// The comparison is case-insensitive on purpose. This package generates
-// MessageID inconsistently — Delete builds it with a bare uuid.New().String()
-// while every other call site upper-cases it — and the server echoes back
-// whatever case it was given, so a case-sensitive compare would reject Delete's
-// own response. Note the honest scope: Delete is currently only reached from
-// client.RemoveDisconnectedSession, which wsmancer never calls, so a
-// case-sensitive compare passes every live path today. That makes this a latent
-// trap rather than an active bug — which is exactly why it is pinned by a unit
-// test instead of being left to a live harness that cannot reach it.
-func checkRelatesTo(requestID string, respBody []byte) error {
-	if requestID == "" {
-		// No correlator was sent, so there is nothing to verify against. No
-		// caller in this package does this; it is not a supported bypass.
-		return nil
+func checkSOAPResponse(data []byte, postErr error, expected xml.Name, out any) error {
+	if postErr != nil {
+		if len(data) > 0 {
+			if fault, err := ParseFault(data); err == nil && fault != nil {
+				return fault
+			}
+		}
+		return postErr
 	}
-	var env relatesToEnvelope
-	if err := xml.Unmarshal(respBody, &env); err != nil {
-		// Not a parseable SOAP envelope. The per-method unmarshal that follows
-		// will produce the better diagnostic, so do not mask it here.
-		return nil
+	fault, err := decodeSOAPResponse(data, expected, out)
+	if err != nil {
+		return err
 	}
-	if got := env.Header.RelatesTo; !strings.EqualFold(got, requestID) {
-		return fmt.Errorf("%w: got RelatesTo %q, sent MessageID %q",
-			ErrUncorrelatedResponse, got, requestID)
+	if fault != nil {
+		return fault
 	}
 	return nil
 }
 
-// CloseIdleConnections closes any idle connections in the underlying transport.
-// This forces a fresh NTLM handshake for subsequent requests.
+// CloseIdleConnections closes idle connections in the underlying transport.
 func (c *Client) CloseIdleConnections() {
 	c.transport.CloseIdleConnections()
 }
 
-// Response types for XML parsing.
+// Close closes the transport and releases its authentication resources.
+func (c *Client) Close() error {
+	return c.transport.Close()
+}
 
 type createResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		ResourceCreated struct {
-			Address             string `xml:"Address"`
-			ReferenceParameters struct {
-				ResourceURI string `xml:"ResourceURI"`
-				SelectorSet struct {
-					Selectors []Selector `xml:"Selector"`
-				} `xml:"SelectorSet"`
-			} `xml:"ReferenceParameters"`
-		} `xml:"ResourceCreated"`
-	} `xml:"Body"`
+	Address             string `xml:"Address"`
+	ReferenceParameters struct {
+		ResourceURI string `xml:"ResourceURI"`
+		SelectorSet struct {
+			Selectors []Selector `xml:"Selector"`
+		} `xml:"SelectorSet"`
+	} `xml:"ReferenceParameters"`
 }
 
 type commandResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		CommandResponse struct {
-			CommandID string `xml:"CommandId"`
-		} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandResponse"`
-	} `xml:"Body"`
+	CommandID string `xml:"CommandId"`
 }
 
 type receiveResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		ReceiveResponse struct {
-			Streams []struct {
-				Name      string `xml:"Name,attr"`
-				CommandID string `xml:"CommandId,attr"`
-				Content   string `xml:",chardata"`
-			} `xml:"Stream"`
-			CommandState struct {
-				CommandID string `xml:"CommandId,attr"`
-				State     string `xml:"State,attr"`
-				ExitCode  *int   `xml:"ExitCode"`
-			} `xml:"CommandState"`
-		} `xml:"ReceiveResponse"`
-	} `xml:"Body"`
+	Streams []struct {
+		Name      string `xml:"Name,attr"`
+		CommandID string `xml:"CommandId,attr"`
+		Content   string `xml:",chardata"`
+	} `xml:"Stream"`
+	CommandState struct {
+		State    string `xml:"State,attr"`
+		ExitCode *int   `xml:"ExitCode"`
+	} `xml:"CommandState"`
 }
 
-type connectResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		ConnectResponse struct {
-			ConnectResponseXml string `xml:"connectResponseXml"`
-		} `xml:"ConnectResponse"`
-	} `xml:"Body"`
+// StreamDecodeError reports a corrupt stream in a Receive response. Other
+// streams in the response may still be returned with the error.
+type StreamDecodeError struct {
+	Stream    string
+	CommandID string
+	Err       error
+}
+
+func (e *StreamDecodeError) Error() string {
+	return fmt.Sprintf("decode WSMan %q stream for command %q: %v", e.Stream, e.CommandID, e.Err)
+}
+
+func (e *StreamDecodeError) Unwrap() error {
+	return e.Err
 }
 
 // Disconnect disconnects the shell on the server without closing it.
 // The shell remains active and can be reconnected to later.
 func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
-	env := NewEnvelope().
-		WithAction(ActionDisconnect).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionDisconnect).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -588,19 +610,8 @@ func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
 	}
 	env.WithBody(bodyBytes)
 
-	respBody, err := c.sendEnvelope(ctx, env)
-	if err != nil {
-		return fmt.Errorf("disconnect: %w", err)
-	}
-
-	// Response should be just Empty or DisconnectResponse
-	fmt.Fprintf(os.Stderr, "DEBUG: Disconnect Response: %s\n", string(respBody))
-
-	if len(respBody) == 0 {
-		return nil
-	}
-	// We could parse it, but we mainly care strictly about error (fault).
-	return nil
+	_, err = c.sendEnvelope(ctx, env)
+	return err
 }
 
 // Reconnect reconnects to a disconnected shell.
@@ -611,13 +622,8 @@ func (c *Client) Reconnect(ctx context.Context, shellID string) error {
 	// If it DOES, then the user must provide ALL selectors, which is hard.
 	// For now, valid assumption is ShellID is unique enough for Reconnect.
 
-	env := NewEnvelope().
-		WithAction(ActionReconnect).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionReconnect).
 		WithResourceURI(ResourceURIPowerShell).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
 		WithShellNamespace().
 		WithSelector("ShellId", shellID)
 
@@ -648,181 +654,239 @@ func (c *Client) Reconnect(ctx context.Context, shellID string) error {
 // (SessionCapability + ConnectRunspacePool messages).
 // Returns the base64-decoded response data from the server.
 func (c *Client) Connect(ctx context.Context, shellID string, connectXML string) ([]byte, error) {
-	env := NewEnvelope().
-		WithAction(ActionConnect).
-		WithTo(c.endpoint).
-		WithResourceURI(ResourceURIPowerShell).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
+	return c.ConnectWithResourceURI(ctx, shellID, connectXML, ResourceURIPowerShell)
+}
+
+// ValidCommandID accepts bounded opaque server identifiers. PSRP pipeline
+// IDs are separate UUIDs and must not be substituted for this value.
+func ValidCommandID(id string) bool {
+	return id != "" && len(id) <= 2048 && utf8.ValidString(id) && strings.IndexFunc(id, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) || r == 0xfffe || r == 0xffff }) < 0
+}
+
+func (c *Client) connectEnvelope(shellID, resourceURI string) *Envelope {
+	return c.newRequest(ActionConnect).
+		WithResourceURI(resourceURI).
 		WithShellNamespace().
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S").
-		WithLocale("en-US").
-		WithDataLocale("en-US").
+		WithMaxEnvelopeSize(512000).
+		WithOptionMustComply("ProtocolVersion", "2.2").
 		WithSelector("ShellId", shellID)
+}
 
-	// Build body with connectXml containing PSRP handshake data
-	// Format matches pypsrp exactly: <rsp:Connect><connectXml xmlns="...">base64data</connectXml></rsp:Connect>
-	body := `<rsp:Connect xmlns:rsp="` + NsShell + `">
-  <connectXml xmlns="http://schemas.microsoft.com/powershell">` + connectXML + `</connectXml>
-</rsp:Connect>`
-	env.WithBody([]byte(body))
-
-	respBody, err := c.sendEnvelope(ctx, env)
+// ConnectCommand attaches to a disconnected command after the shell Connect.
+// The command ID is the server's exact CommandResponse value (MS-PSRP 3.1.5.3.14).
+func (c *Client) ConnectCommand(ctx context.Context, shellID, resourceURI, commandID string) error {
+	if shellID == "" || resourceURI == "" || !ValidCommandID(commandID) {
+		return errors.New("invalid reconnect target")
+	}
+	body, err := xml.Marshal(struct {
+		XMLName   xml.Name `xml:"rsp:Connect"`
+		CommandID string   `xml:"CommandId,attr"`
+	}{CommandID: commandID})
 	if err != nil {
+		return err
+	}
+	env := c.connectEnvelope(shellID, resourceURI).WithBody(body)
+	return c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: connectResponseElement}, &struct{}{})
+}
+
+// ConnectWithResourceURI reconnects to a disconnected PowerShell endpoint using its resource URI.
+func (c *Client) ConnectWithResourceURI(ctx context.Context, shellID, connectXML, resourceURI string) ([]byte, error) {
+	if resourceURI == "" {
+		return nil, errors.New("missing resource URI for the disconnected shell")
+	}
+	env := c.connectEnvelope(shellID, resourceURI)
+	payload := struct {
+		XMLName    xml.Name `xml:"rsp:Connect"`
+		ConnectXML string   `xml:"http://schemas.microsoft.com/powershell connectXml"`
+	}{ConnectXML: connectXML}
+	body, err := xml.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("encode connect request: %w", err)
+	}
+	var resp struct {
+		ConnectResponseXML []string `xml:"http://schemas.microsoft.com/powershell connectResponseXml"`
+	}
+	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Space: NsShell, Local: connectResponseElement}, &resp); err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-
-	// Parse response to extract connectResponseXml
-	var resp connectResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		// Return raw response if parsing fails
-		return respBody, nil
+	if len(resp.ConnectResponseXML) != 1 {
+		return nil, errors.New("expected one connectResponseXml payload")
 	}
-
-	// Decode base64 response data
-	if resp.Body.ConnectResponse.ConnectResponseXml != "" {
-		decoded, err := base64.StdEncoding.DecodeString(resp.Body.ConnectResponse.ConnectResponseXml)
-		if err != nil {
-			return nil, fmt.Errorf("decode connect response: %w", err)
+	encoded := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
 		}
-		return decoded, nil
-	}
-
-	return respBody, nil
-}
-
-// EnumerateShell represents a shell discovered via WSMan Enumerate.
-type EnumerateShell struct {
-	ShellID string
-	Name    string
-	State   string
-	Owner   string
-}
-
-// enumerateResponse is for parsing WSMan Enumerate response.
-type enumerateResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		EnumerateResponse struct {
-			Items struct {
-				Shells []struct {
-					ShellID string `xml:"ShellId"`
-					Name    string `xml:"Name"`
-					State   string `xml:"State"`
-					Owner   string `xml:"Owner"`
-				} `xml:"Shell"`
-			} `xml:"Items"`
-		} `xml:"EnumerateResponse"`
-	} `xml:"Body"`
-}
-
-// Enumerate lists available shells on the server.
-// Returns a list of shells with their IDs, which can be used for reconnection.
-func (c *Client) Enumerate(ctx context.Context) ([]EnumerateShell, error) {
-	env := NewEnvelope().
-		WithAction(ActionEnumerate).
-		WithTo(c.endpoint).
-		WithResourceURI(NsShell). // Use shell namespace to enumerate shells
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S")
-
-	// Body with OptimizeEnumeration and MaxElements
-	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">
-  <wsman:OptimizeEnumeration/>
-  <wsman:MaxElements>32000</wsman:MaxElements>
-</wsen:Enumerate>`, NsEnumeration, NsWsman)
-	env.WithBody([]byte(body))
-
-	respBody, err := c.sendEnvelope(ctx, env)
+		return r
+	}, resp.ConnectResponseXML[0])
+	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return nil, fmt.Errorf("enumerate: %w", err)
+		return nil, fmt.Errorf("decode connect response: %w", err)
 	}
-
-	// Parse response
-	var resp enumerateResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		// Return empty list on parse error, log for debugging
-		if os.Getenv("PSRP_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "DEBUG: Enumerate response parse error: %v\nResponse: %s\n", err, string(respBody))
-		}
-		return nil, nil
+	if len(data) == 0 {
+		return nil, errors.New("missing connectResponseXml payload")
 	}
-
-	// Convert to EnumerateShell
-	var shells []EnumerateShell
-	for _, s := range resp.Body.EnumerateResponse.Items.Shells {
-		shells = append(shells, EnumerateShell{
-			ShellID: s.ShellID,
-			Name:    s.Name,
-			State:   s.State,
-			Owner:   s.Owner,
-		})
-	}
-
-	return shells, nil
+	return data, nil
 }
 
-// EnumerateCommands lists commands (pipelines) for a specific shell.
-// This is used to discover disconnected pipelines within a shell.
-func (c *Client) EnumerateCommands(ctx context.Context, shellID string) ([]string, error) {
-	env := NewEnvelope().
-		WithAction(ActionEnumerate).
-		WithTo(c.endpoint).
-		WithResourceURI(NsShell + "/Command"). // Command resource URI
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.sessionID).
-		WithMaxEnvelopeSize(153600).
-		WithOperationTimeout("PT60S")
+// Subscribe subscribes to an event source.
+func (c *Client) Subscribe(ctx context.Context, resourceURI string, filter string) (*Subscription, error) {
+	return c.SubscribeWithExpiry(ctx, resourceURI, filter, 10*time.Minute)
+}
 
-	// Body with filter by ShellId
-	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">
-  <wsman:OptimizeEnumeration/>
-  <wsman:MaxElements>32000</wsman:MaxElements>
-  <wsman:Filter Dialect="http://schemas.dmtf.org/wbem/wsman/1/wsman/SelectorFilter">
-    <wsman:SelectorSet>
-      <wsman:Selector Name="ShellId">%s</wsman:Selector>
-    </wsman:SelectorSet>
-  </wsman:Filter>
-</wsen:Enumerate>`, NsEnumeration, NsWsman, shellID)
-	env.WithBody([]byte(body))
+// SubscribeWithExpiry creates a pull subscription with the requested positive lifetime.
+func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter string, expires time.Duration) (*Subscription, error) {
+	if expires <= 0 {
+		return nil, errors.New("subscription expiry must be positive")
+	}
+	env := c.newRequest(ActionSubscribe).
+		WithResourceURI(resourceURI).
+		WithMaxEnvelopeSize(512000).
+		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
 
-	respBody, err := c.sendEnvelope(ctx, env)
+	// Subscribe Body
+	body := Subscribe{
+		Wse: NsEventing,
+		Delivery: Delivery{
+			Mode: DeliveryModePull,
+		},
+		Expires: xmlDuration(expires),
+		Filter: Filter{
+			Dialect: "http://schemas.microsoft.com/wbem/wsman/1/WQL",
+			Query:   filter,
+		},
+	}
+
+	bodyBytes, err := xml.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("enumerate commands: %w", err)
+		return nil, fmt.Errorf("marshal subscribe body: %w", err)
+	}
+	env.WithBody(bodyBytes)
+
+	var resp struct {
+		SubscriptionManager managerReply `xml:"SubscriptionManager"`
+		Expires             string       `xml:"Expires"`
+		EnumerationContext  string       `xml:"EnumerationContext"`
+	}
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "SubscribeResponse"}, &resp); err != nil {
+		return nil, fmt.Errorf("subscribe: %w", err)
+	}
+	if resp.EnumerationContext == "" || strings.TrimSpace(resp.SubscriptionManager.Address) == "" {
+		return nil, errors.New("subscribe response is missing its pull context or subscription manager")
+	}
+	sub := resp.SubscriptionManager.subscription(resourceURI)
+	sub.EnumerationContext = resp.EnumerationContext
+	sub.Expires = resp.Expires
+	return sub, nil
+}
+
+func xmlDuration(expires time.Duration) string {
+	switch {
+	case expires%time.Hour == 0:
+		return fmt.Sprintf("PT%dH", expires/time.Hour)
+	case expires%time.Minute == 0:
+		return fmt.Sprintf("PT%dM", expires/time.Minute)
+	case expires%time.Second == 0:
+		return fmt.Sprintf("PT%dS", expires/time.Second)
+	default:
+		fraction := strings.TrimRight(fmt.Sprintf("%09d", expires%time.Second), "0")
+		return fmt.Sprintf("PT%d.%sS", expires/time.Second, fraction)
+	}
+}
+
+// Unsubscribe cancels a subscription.
+func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
+	if sub == nil || sub.Manager == nil {
+		return fmt.Errorf("missing subscription manager endpoint")
 	}
 
-	// Parse response for CommandId elements
-	type commandEnumerateResp struct {
-		XMLName xml.Name `xml:"Envelope"`
-		Body    struct {
-			EnumerateResponse struct {
-				Items struct {
-					Commands []struct {
-						CommandID string `xml:"CommandId"`
-					} `xml:"Command"`
-				} `xml:"Items"`
-			} `xml:"EnumerateResponse"`
-		} `xml:"Body"`
+	env := c.newRequest(ActionUnsubscribe).
+		WithTo(sub.Manager.Address).
+		WithMaxEnvelopeSize(512000)
+	if uri := strings.TrimSpace(sub.Manager.ResourceURI); uri != "" {
+		env.WithResourceURI(uri)
+	}
+	switch sub.IdentifierNamespace {
+	case NsEventing:
+		env.Header.EventIdentifier = sub.SubscriptionID
+	case NsWsman:
+		env.Header.WSManIdentifier = sub.SubscriptionID
 	}
 
-	var resp commandEnumerateResp
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		if os.Getenv("PSRP_DEBUG") != "" {
-			fmt.Fprintf(os.Stderr, "DEBUG: EnumerateCommands response parse error: %v\nResponse: %s\n", err, string(respBody))
-		}
-		return nil, nil
+	// Add Selectors from Manager
+	for _, s := range sub.Manager.Selectors {
+		env.WithSelector(s.Name, s.Value)
 	}
 
-	var commandIDs []string
-	for _, cmd := range resp.Body.EnumerateResponse.Items.Commands {
-		commandIDs = append(commandIDs, cmd.CommandID)
+	// Unsubscribe Body
+	body := Unsubscribe{
+		Wse: NsEventing,
+	}
+	bodyBytes, err := xml.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal unsubscribe body: %w", err)
+	}
+	env.WithBody(bodyBytes)
+
+	_, err = c.sendEnvelope(ctx, env)
+	if err != nil {
+		return fmt.Errorf("unsubscribe: %w", err)
 	}
 
-	return commandIDs, nil
+	return nil
+}
+
+// PullOptions sets the server-side limits for one enumeration or event Pull.
+// The request context and HTTP timeout can end the request earlier.
+type PullOptions struct {
+	MaxElements      int           // Requested items per response. Zero selects 100.
+	MaxTime          time.Duration // Time to collect items. Zero selects 5 seconds.
+	OperationTimeout time.Duration // WSMan operation header. Zero selects 20 seconds.
+}
+
+// Validate checks the requested limits without changing them.
+func (o PullOptions) Validate() error {
+	if o.MaxElements < 0 || o.MaxTime < 0 || o.OperationTimeout < 0 {
+		return errors.New("WSMan Pull limits must be nonnegative")
+	}
+	return nil
+}
+
+// Pull retrieves items from a subscription or enumeration. Nonpositive
+// maxElements retains the historical default of 100.
+func (c *Client) Pull(ctx context.Context, resourceURI string, enumContext string, maxElements int) (*PullResponse, error) {
+	return c.PullWithOptions(ctx, resourceURI, enumContext, PullOptions{MaxElements: max(0, maxElements)})
+}
+
+// PullWithOptions retrieves one batch without changing the client's other requests.
+func (c *Client) PullWithOptions(ctx context.Context, resourceURI, enumContext string, opts PullOptions) (*PullResponse, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+
+	env := c.newRequest(ActionPull).
+		WithResourceURI(resourceURI).
+		WithMaxEnvelopeSize(512000)
+	if opts.OperationTimeout > 0 {
+		env.WithOperationTimeout(xmlDuration(opts.OperationTimeout))
+	}
+
+	// Pull Body
+	body := Pull{
+		Wsen:               NsEnumeration,
+		EnumerationContext: enumContext,
+		MaxElements:        cmp.Or(opts.MaxElements, 100),
+		MaxTime:            xmlDuration(cmp.Or(opts.MaxTime, 5*time.Second)),
+	}
+
+	bodyBytes, err := xml.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("marshal pull body: %w", err)
+	}
+	env.WithBody(bodyBytes)
+
+	var resp PullResponse
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "PullResponse"}, &resp); err != nil {
+		return nil, fmt.Errorf("pull: %w", err)
+	}
+	return &resp, nil
 }

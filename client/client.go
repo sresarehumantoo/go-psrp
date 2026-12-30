@@ -2,14 +2,11 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -18,22 +15,28 @@ import (
 	"unicode/utf16"
 
 	"github.com/google/uuid"
+	"github.com/sresarehumantoo/go-psrp/hvsock"
 	"github.com/sresarehumantoo/go-psrp/powershell"
 	"github.com/sresarehumantoo/go-psrp/wsman"
-	"github.com/sresarehumantoo/go-psrp/wsman/auth"
 	"github.com/sresarehumantoo/go-psrp/wsman/transport"
-	"github.com/smnsjas/go-psrpcore/messages"
-	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
-	"github.com/smnsjas/go-psrpcore/serialization"
+)
+
+// Sentinel errors for common failure scenarios.
+// Use errors.Is() to check for these conditions.
+var (
+	// ErrNotConnected is returned when an operation requires a connection
+	// but Connect() has not been called or the connection was lost.
+	ErrNotConnected = errors.New("client not connected")
 )
 
 // AuthType specifies the authentication mechanism.
 type AuthType int
 
 const (
-	// AuthNegotiate uses SPNEGO - tries Kerberos first, falls back to NTLM.
-	// This is the recommended default for most Windows environments.
+	// AuthNegotiate negotiates Kerberos. If the default Kerberos configuration
+	// is absent, explicit password credentials may use NTLM over
+	// verified HTTPS. Use AuthKerberos to forbid fallback.
 	AuthNegotiate AuthType = iota
 	// AuthBasic uses HTTP Basic authentication.
 	AuthBasic
@@ -53,6 +56,25 @@ const (
 	TransportHvSocket
 )
 
+// Transport name string constants (for serialization/logging)
+const (
+	TransportNameWSMan    = "wsman"
+	TransportNameHvSocket = "hvsocket"
+	TransportNameUnknown  = "unknown"
+)
+
+// String returns a string representation of the transport type.
+func (t TransportType) String() string {
+	switch t {
+	case TransportWSMan:
+		return TransportNameWSMan
+	case TransportHvSocket:
+		return TransportNameHvSocket
+	default:
+		return TransportNameUnknown
+	}
+}
+
 // CloseStrategy specifies how the client should be closed.
 type CloseStrategy int
 
@@ -66,8 +88,92 @@ const (
 	CloseStrategyForce
 )
 
+// ReconnectPolicy configures automatic reconnection behavior.
+type ReconnectPolicy struct {
+	// Enabled activates automatic reconnection on transient failures.
+	Enabled bool
+
+	// MaxAttempts is the maximum number of reconnection attempts.
+	// 0 means infinite retries.
+	MaxAttempts int
+
+	// InitialDelay is the delay before the first reconnection attempt.
+	InitialDelay time.Duration
+
+	// MaxDelay is the maximum delay between reconnection attempts.
+	// Delays grow exponentially up to this cap.
+	MaxDelay time.Duration
+
+	// Jitter adds randomness to delays to prevent thundering herd.
+	// Value between 0.0 (no jitter) and 1.0 (up to 100% jitter).
+	Jitter float64
+}
+
+// DefaultReconnectPolicy returns a sensible default reconnection policy.
+func DefaultReconnectPolicy() ReconnectPolicy {
+	return ReconnectPolicy{
+		Enabled:      false, // Opt-in
+		MaxAttempts:  5,
+		InitialDelay: 1 * time.Second,
+		MaxDelay:     30 * time.Second,
+		Jitter:       0.2,
+	}
+}
+
+// RetryPolicy configures command retry behavior for transient failures.
+type RetryPolicy struct {
+	// Enabled explicitly permits replay. Only use this for idempotent commands.
+	Enabled bool
+
+	// MaxAttempts is the maximum number of attempts including the first one.
+	// Example: MaxAttempts=3 means 1 original execution + 2 retries.
+	// Default: 3.
+	MaxAttempts int
+
+	// InitialDelay is the delay before the first retry.
+	// Default: 100ms.
+	InitialDelay time.Duration
+
+	// MaxDelay is the maximum delay between retries (exponential cap).
+	// Default: 5s.
+	MaxDelay time.Duration
+
+	// Multiplier is the backoff multiplier.
+	// Default: 2.0.
+	Multiplier float64
+
+	// Jitter adds randomness to backoff delay to prevent thundering herd.
+	// Value is a factor (0.0-1.0). Example: 0.1 means ±10% variation.
+	// Default: 0.1.
+	Jitter float64
+
+	// MaxDuration is the maximum total time for all retry attempts.
+	// If set, retries stop when this duration expires regardless of MaxAttempts.
+	// Zero means no duration limit.
+	// Default: 0 (no limit).
+	MaxDuration time.Duration
+}
+
+// DefaultRetryPolicy returns a conservative default retry policy.
+func DefaultRetryPolicy() *RetryPolicy {
+	return &RetryPolicy{
+		Enabled:      true,
+		MaxAttempts:  3,
+		InitialDelay: 100 * time.Millisecond,
+		MaxDelay:     5 * time.Second,
+		Multiplier:   2.0,
+		Jitter:       0.1, // 10% jitter to prevent thundering herd
+	}
+}
+
 // Config holds configuration for a PSRP client.
 type Config struct {
+	// MaxOutputBytes bounds the total encoded records collected by Execute and recovery.
+	// Zero selects 64 MiB. Use ExecuteStream to process larger results incrementally.
+	MaxOutputBytes int64
+	// MaxMessageBytes limits each reassembled PSRP object. Zero selects 64 MiB.
+	MaxMessageBytes int
+
 	// Port is the WinRM port (default: 5985 for HTTP, 5986 for HTTPS).
 	Port int
 
@@ -78,16 +184,20 @@ type Config struct {
 	// WARNING: Only use for testing.
 	InsecureSkipVerify bool
 
-	// Timeout is the operation timeout.
+	// Timeout bounds individual HTTP requests and waits for an available
+	// runspace. Use a context deadline to bound an entire command.
 	Timeout time.Duration
+
+	// PipelineChannelTimeout bounds delivery to a full output stream.
+	// Zero keeps the core default (five seconds). Drain all streams promptly.
+	PipelineChannelTimeout time.Duration
+
+	// PipelineChannelCapacity is the record capacity of each of seven pipeline
+	// streams. Zero selects 100. This is independent of event subscriptions.
+	PipelineChannelCapacity int
 
 	// AuthType specifies the authentication type (Basic, NTLM, or Kerberos).
 	AuthType AuthType
-
-	// CustomAuthenticator, if set, overrides AuthType and is used verbatim to
-	// wrap the HTTP transport. (Fork patch: lets us inject a sealing+PtH NTLM
-	// provider without go-psrp needing to know about it.)
-	CustomAuthenticator auth.Authenticator
 
 	// Username for authentication.
 	Username string
@@ -108,14 +218,29 @@ type Config struct {
 	// CCachePath is the path to the credential cache (optional).
 	CCachePath string
 
+	// TargetSPN is the Kerberos Service Principal Name (e.g., "HTTP/server.domain.com").
+	// If empty, defaults to "WSMAN/<hostname>".
+	TargetSPN string
+
 	// Transport specifies the transport mechanism (WSMan or HvSocket).
 	Transport TransportType
+
+	// WSManOptions controls SOAP request timeouts and language tags.
+	WSManOptions wsman.RequestOptions
+
+	// HvSocketOptions controls PowerShell Direct authentication and socket I/O.
+	HvSocketOptions hvsock.Options
 
 	// VMID is the Hyper-V VM GUID (Required for TransportHvSocket).
 	VMID string
 
-	// ConfigurationName is the PowerShell configuration name (Optional, for HvSocket).
+	// ConfigurationName is the PowerShell configuration name (e.g., "Microsoft.Exchange").
+	// If empty, defaults to "Microsoft.PowerShell".
 	ConfigurationName string
+
+	// ResourceURI is the full WSMan resource URI (overrides ConfigurationName).
+	// Default: http://schemas.microsoft.com/powershell/Microsoft.PowerShell
+	ResourceURI string
 
 	// MaxRunspaces limits the number of concurrent pipeline executions.
 	// Default: 1 (safe). Set to > 1 to enable concurrent execution if server supports it.
@@ -126,7 +251,7 @@ type Config struct {
 	MaxConcurrentCommands int
 
 	// MaxQueueSize limits the number of commands waiting for a runspace.
-	// If 0, queue is unbounded. If > 0, Execute() returns ErrQueueFull if queue is full.
+	// Negative values allow unlimited waiting. Zero rejects waiting with ErrQueueFull.
 	MaxQueueSize int
 
 	// KeepAliveInterval specifies the interval for sending PSRP keepalive messages
@@ -142,48 +267,122 @@ type Config struct {
 	// RunspaceOpenTimeout specifies the maximum time to wait for a runspace to open.
 	// If 0, defaults to 60 seconds.
 	RunspaceOpenTimeout time.Duration
+
+	// EnableCBT enables Channel Binding Tokens (CBT) for NTLM authentication.
+	// When enabled, the client will include a CBT derived from the TLS server
+	// certificate in NTLM authentication, protecting against NTLM relay attacks.
+	// Requires HTTPS (UseTLS: true). Only applies to NTLM authentication.
+	EnableCBT bool
+
+	// Reconnect configures automatic reconnection behavior.
+	// If Reconnect.Enabled is true, the client will attempt to reconnect
+	// when the pool is broken (e.g., connection lost).
+	// This handles pool-level recovery.
+	Reconnect ReconnectPolicy
+
+	// Retry configures command-level retry behavior for transient failures.
+	// If nil, retry is disabled (default).
+	// This handles transient network/transport errors during command execution.
+	//
+	// IMPORTANT: Retry assumes idempotent commands. Non-idempotent commands
+	// with side effects may execute multiple times if retried.
+	Retry *RetryPolicy
+
+	// CircuitBreaker configures the circuit breaker to fail fast when server is down.
+	// This prevents resource exhaustion by stopping requests after a threshold of failures.
+	CircuitBreaker *CircuitBreakerPolicy
+
+	// ProxyURL is the HTTP/HTTPS proxy server URL (e.g., "http://proxy.corp.com:8080").
+	// Special values:
+	//   - Empty string (default): uses environment variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY)
+	//   - "direct": bypasses proxy entirely, ignoring environment variables
+	// Only applies to WSMan transport.
+	ProxyURL string
+}
+
+// LogValue implements slog.LogValuer to redact sensitive fields.
+func (c Config) LogValue() slog.Value {
+	// Common config fields
+	attrs := []slog.Attr{
+		slog.Int("Port", c.Port),
+		slog.Bool("UseTLS", c.UseTLS),
+		slog.Bool("InsecureSkipVerify", c.InsecureSkipVerify),
+		slog.String("Timeout", c.Timeout.String()),
+		slog.String("AuthType", fmt.Sprintf("%d", c.AuthType)),
+		slog.String("Username", c.Username),
+		slog.String("Password", "********"), // REDACTED
+		slog.String("Domain", c.Domain),
+		slog.String("Transport", c.Transport.String()),
+		slog.String("VMID", c.VMID),
+		slog.String("ConfigurationName", c.ConfigurationName),
+		slog.String("ResourceURI", c.ResourceURI),
+		slog.Int("MaxRunspaces", c.MaxRunspaces),
+	}
+
+	return slog.GroupValue(attrs...)
+}
+
+// IsHvSocket returns true if the client is using the HvSocket transport.
+// It checks both the configuration and the active backend implementation.
+func (c *Client) IsHvSocket() bool {
+	return c.config.Transport == TransportHvSocket
+}
+
+// CircuitBreakerPolicy configures the failure threshold and recovery timeout.
+type CircuitBreakerPolicy struct {
+	// Enabled activates the circuit breaker.
+	Enabled bool
+
+	// FailureThreshold is the number of consecutive failures before opening the breaker.
+	// Default: 5.
+	FailureThreshold int
+
+	// ResetTimeout is the duration to wait before testing the connection (Half-Open).
+	// Default: 30s.
+	ResetTimeout time.Duration
+
+	// SuccessThreshold is the number of consecutive successes required in Half-Open
+	// state before transitioning to Closed. Prevents premature recovery.
+	// Default: 1.
+	SuccessThreshold int
+
+	// OnStateChange is called when the circuit breaker state changes.
+	// Called asynchronously to prevent blocking.
+	OnStateChange func(from, to CircuitState)
+
+	// OnOpen is called when the circuit opens (too many failures).
+	OnOpen func()
+
+	// OnClose is called when the circuit closes (recovery successful).
+	OnClose func()
+
+	// OnHalfOpen is called when the circuit enters half-open state.
+	OnHalfOpen func()
+}
+
+// DefaultCircuitBreakerPolicy returns sensible defaults.
+func DefaultCircuitBreakerPolicy() *CircuitBreakerPolicy {
+	return &CircuitBreakerPolicy{
+		Enabled:          true,
+		FailureThreshold: 5,
+		ResetTimeout:     30 * time.Second,
+		SuccessThreshold: 1, // Single success by default (backward compatible)
+	}
 }
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		Port:                  5985,
-		UseTLS:                false,
-		Timeout:               60 * time.Second,
-		AuthType:              AuthNegotiate, // Kerberos preferred, NTLM fallback
-		MaxRunspaces:          1,             // Default to safe serial execution
-		MaxConcurrentCommands: 1,             // Deprecated
-		MaxQueueSize:          -1,            // Unbounded by default
+		Port:                  0, // choose the WinRM port from the effective scheme
+		UseTLS:                true,
+		Timeout:               120 * time.Second,
+		AuthType:              AuthNegotiate,
+		MaxRunspaces:          1,  // Default to safe serial execution
+		MaxConcurrentCommands: 1,  // Deprecated
+		MaxQueueSize:          -1, // Unbounded by default
 		RunspaceOpenTimeout:   60 * time.Second,
+		Reconnect:             DefaultReconnectPolicy(),
 	}
-}
-
-// Validate checks that the configuration is valid.
-func (c *Config) Validate() error {
-	// A custom authenticator supplies credentials itself (e.g. pass-the-hash),
-	// so skip the username/password requirements.
-	if c.CustomAuthenticator != nil {
-		return nil
-	}
-
-	if c.Username == "" && !auth.SupportsSSO() {
-		return errors.New("username is required")
-	}
-
-	// For Kerberos and Negotiate auth, password is optional if ccache or keytab is provided
-	if c.AuthType == AuthKerberos || c.AuthType == AuthNegotiate {
-		// Password not required if ccache or keytab is available
-		if c.CCachePath != "" || c.KeytabPath != "" {
-			return nil
-		}
-	}
-
-	// Password required for Basic, NTLM, and Kerberos/Negotiate without ccache
-	// Exception: SSO mode (empty username on Windows) doesn't need password
-	if c.Password == "" && c.Username != "" {
-		return errors.New("password is required")
-	}
-	return nil
 }
 
 func encodePowerShellScript(script string) string {
@@ -197,6 +396,11 @@ func encodePowerShellScript(script string) string {
 
 // Client is a high-level PSRP client for executing PowerShell commands.
 type Client struct {
+	winrsReady      bool
+	wsmanLifetime   context.Context
+	wsmanCancel     context.CancelFunc
+	wsmanOperations sync.WaitGroup
+
 	mu sync.Mutex
 
 	hostname string
@@ -207,8 +411,11 @@ type Client struct {
 	// wsman is the underlying WSMan client (for WSMan transport)
 	wsman *wsman.Client
 
-	// Message fragmentation
-	fragmentBuffer bytes.Buffer
+	lifecycle   sync.Mutex // serializes publication and teardown, independent of the state lock
+	setupCancel context.CancelFunc
+	session     context.Context
+	endSession  context.CancelFunc
+	jobs        map[string]*asyncJob
 
 	// backend is the PSRP transport backend (WSMan or HvSocket).
 	backend powershell.RunspaceBackend
@@ -217,12 +424,14 @@ type Client struct {
 	backendFactory func() (powershell.RunspaceBackend, error)
 
 	// psrpPool is the PSRP RunspacePool state machine.
-	// psrpPool is the PSRP RunspacePool state machine.
-	psrpPool  *runspace.Pool
-	poolID    uuid.UUID
-	connected bool
-	closed    bool
-	callID    *callIDManager // Manages atomic PSRP message IDs
+	psrpPool    *runspace.Pool
+	poolID      uuid.UUID
+	connected   bool
+	closed      bool
+	needsRepair bool
+	closeDone   chan struct{}
+	closeErr    error
+	operations  sync.WaitGroup
 
 	// Concurrency control
 	semaphore *poolSemaphore // Limits concurrent command execution
@@ -231,12 +440,18 @@ type Client struct {
 	// Logging
 	slogLogger *slog.Logger
 
-	// File-based recovery state
-	outputFiles map[string]string // Maps PipelineID to remote file path
-
 	// Keepalive management
 	keepAliveDone chan struct{}
 	keepAliveWg   sync.WaitGroup
+
+	// Automatic reconnection
+	reconnectMgr *reconnectManager
+
+	// Circuit Breaker (Fail Fast)
+	circuitBreaker *CircuitBreaker
+
+	// Security logging (NIST SP 800-92)
+	securityLogger *SecurityLogger
 }
 
 // SessionState represents the serialized state of a client session
@@ -250,11 +465,16 @@ type SessionState struct {
 	PipelineIDs []string `json:"pipeline_ids,omitempty"` // Active pipeline IDs
 
 	// WSMan specific
-	ShellID string `json:"shell_id,omitempty"`
+	Endpoint    string            `json:"endpoint,omitempty"`
+	ResourceURI string            `json:"resource_uri,omitempty"`
+	CommandIDs  map[string]string `json:"command_ids,omitempty"`
+	ShellID     string            `json:"shell_id,omitempty"`
 
 	// HvSocket specific
-	VMID        string            `json:"vm_id,omitempty"`
-	ServiceID   string            `json:"service_id,omitempty"`
+	VMID      string            `json:"vm_id,omitempty"`
+	ServiceID string            `json:"service_id,omitempty"`
+	OutputIDs map[string]string `json:"output_ids,omitempty"`
+	// Deprecated: paths are rejected on load. Only opaque IDs can be recovered.
 	OutputPaths map[string]string `json:"output_paths,omitempty"` // HvSocket file recovery paths
 }
 
@@ -266,7 +486,8 @@ func (c *Client) SetSlogLogger(logger *slog.Logger) {
 
 	// Propagate to pool if already exists
 	if c.psrpPool != nil {
-		c.psrpPool.SetSlogLogger(logger)
+		// Ignore error - pool may already be opened, logger will just not be set
+		_ = c.psrpPool.SetSlogLogger(logger) //nolint:errcheck // Best-effort logging config
 	}
 }
 
@@ -291,9 +512,10 @@ func (c *Client) ensureLogger() {
 	envLevel := os.Getenv("PSRP_LOG_LEVEL")
 	envDebug := os.Getenv("PSRP_DEBUG")
 
+	const logLevelDebug = "debug"
 	if envLevel != "" {
 		switch strings.ToLower(envLevel) {
-		case "debug":
+		case logLevelDebug:
 			level = slog.LevelDebug
 		case "info":
 			level = slog.LevelInfo
@@ -315,16 +537,16 @@ func (c *Client) ensureLogger() {
 		return
 	}
 
-	// Create logger
-	c.slogLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: level,
-	}))
-}
-
-// logfLocked logs a debug message assuming the client lock is already held.
-func (c *Client) logfLocked(format string, v ...interface{}) {
-	if c.slogLogger != nil {
-		c.slogLogger.Debug(fmt.Sprintf(format, v...))
+	// Use default logger if already configured (respects -quiet, -logfile, etc.)
+	// Only create fallback if default has no handler configured
+	defaultLogger := slog.Default()
+	if defaultLogger.Enabled(context.Background(), level) {
+		c.slogLogger = defaultLogger
+	} else {
+		// Fallback: create minimal stderr logger (for library consumers without CLI)
+		c.slogLogger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+			Level: level,
+		}))
 	}
 }
 
@@ -336,13 +558,6 @@ func (c *Client) logInfo(format string, v ...interface{}) {
 
 	if logger != nil {
 		logger.Info(fmt.Sprintf(format, v...))
-	}
-}
-
-// logInfoLocked logs an informational message assuming the lock is already held.
-func (c *Client) logInfoLocked(format string, v ...interface{}) {
-	if c.slogLogger != nil {
-		c.slogLogger.Info(fmt.Sprintf(format, v...))
 	}
 }
 
@@ -368,398 +583,35 @@ func (c *Client) logError(format string, v ...interface{}) {
 	}
 }
 
-// ReconnectSession connects to an existing disconnected session using the provided state.
-// This is the transport-agnostic version of Reconnect.
-func (c *Client) ReconnectSession(ctx context.Context, state *SessionState) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// 1. Restore client state
-	if state.PoolID != "" {
-		if id, err := uuid.Parse(state.PoolID); err == nil {
-			c.poolID = id
-		}
-	}
-	// Restore MessageID sequence
-	if state.MessageID > 0 {
-		c.callID.Set(state.MessageID)
-	}
-
-	// Restore OutputPaths for file-based recovery
-	if len(state.OutputPaths) > 0 {
-		c.outputFiles = state.OutputPaths
-	} else {
-		c.outputFiles = make(map[string]string)
-	}
-
-	// 2. Initialize Backend based on Transport
-	c.logInfoLocked("ReconnectSession: Restoring transport %s", state.Transport)
-	switch state.Transport {
-	case "hvsocket": // TransportHvSocket string representation
-		// Update config to match state
-		c.config.Transport = TransportHvSocket
-
-		vmIDStr := c.config.VMID
-		if vmIDStr == "" {
-			vmIDStr = state.VMID
-			c.config.VMID = vmIDStr // Sync config
-		}
-		if vmIDStr == "" {
-			return fmt.Errorf("missing vmid in both config and state")
-		}
-		vmID, err := uuid.Parse(vmIDStr)
-		if err != nil {
-			return fmt.Errorf("parse vmid: %w", err)
-		}
-
-		serviceID := c.config.ConfigurationName
-		if serviceID == "" {
-			serviceID = state.ServiceID
-			c.config.ConfigurationName = serviceID // Sync config
-		}
-
-		backend := powershell.NewHvSocketBackend(
-			vmID,
-			c.config.Domain,
-			c.config.Username,
-			c.config.Password,
-			serviceID,
-			c.poolID,
-		)
-		c.backend = backend
-
-		// Connect backend to establish transport
-		if err := backend.Connect(ctx); err != nil {
-			return fmt.Errorf("connect socket: %w", err)
-		}
-
-		// initialize PSRP pool if needed
-		if c.psrpPool == nil {
-			transport := backend.Transport()
-			c.psrpPool = runspace.New(transport, c.poolID)
-			c.ensureLogger()
-			if c.slogLogger != nil {
-				c.psrpPool.SetSlogLogger(c.slogLogger)
-			}
-		}
-
-		// Sync message ID (critical for determining next PSRP message ID)
-		c.psrpPool.SetMessageID(uint64(c.callID.Current()))
-
-		// Check if we are doing file-based recovery (OutputPaths present)
-		// If so, we can't Reattach (persistence unsupported), so we Start New Session (Open).
-		if len(state.OutputPaths) > 0 {
-			// Start fresh session to read files
-			// Note: pool.Open sends RUNSPACEPOOL_INIT
-			if err := c.psrpPool.Open(ctx); err != nil {
-				return fmt.Errorf("open new session for recovery: %w", err)
-			}
-		} else {
-			// Detailed Reattach (performs PSRP handshake via pool.Connect)
-			if err := backend.Reattach(ctx, c.psrpPool, ""); err != nil {
-				return fmt.Errorf("backend reattach: %w", err)
-			}
-		}
-
-		c.connected = true
-		if c.callID == nil {
-			c.callID = newCallIDManager()
-		}
-
-		if c.semaphore == nil {
-			maxRunspaces := c.config.MaxRunspaces
-			if maxRunspaces == 0 && c.config.MaxConcurrentCommands > 0 {
-				maxRunspaces = c.config.MaxConcurrentCommands
-			}
-			if maxRunspaces <= 0 {
-				maxRunspaces = 1 // Default safe
-			}
-			c.semaphore = newPoolSemaphore(maxRunspaces, c.config.MaxQueueSize, c.config.Timeout)
-		}
-
-		return nil
-	case "wsman", "": // Default to WSMan
-		if c.wsman == nil {
-			return fmt.Errorf("wsman client not initialized")
-		}
-		c.backend = powershell.NewWSManBackend(c.wsman, powershell.NewWSManTransport(nil, nil, ""))
-
-		// Use the WSMan-specific Reconnect logic via Reattach
-		// We need to re-implement the core logic of Reconnect here because calling
-		// c.Reconnect() would deadlock (it locks mutex).
-
-		// Reattach logic adapted from Reconnect:
-		if c.psrpPool == nil {
-			transport := c.backend.Transport()
-			if t, ok := transport.(*powershell.WSManTransport); ok {
-				t.SetContext(ctx)
-			}
-			c.psrpPool = runspace.New(transport, c.poolID)
-			c.ensureLogger()
-			if c.slogLogger != nil {
-				c.psrpPool.SetSlogLogger(c.slogLogger)
-			}
-		}
-
-		if wsmanBackend, ok := c.backend.(*powershell.WSManBackend); ok {
-			if err := wsmanBackend.Reattach(ctx, c.psrpPool, state.ShellID); err != nil {
-				return fmt.Errorf("backend reattach: %w", err)
-			}
-		}
-
-		c.connected = true
-
-		// Initialize semaphore if not already done
-		if c.semaphore == nil {
-			maxRunspaces := c.config.MaxRunspaces
-			if maxRunspaces == 0 && c.config.MaxConcurrentCommands > 0 {
-				maxRunspaces = c.config.MaxConcurrentCommands
-			}
-			if maxRunspaces <= 0 {
-				maxRunspaces = 1 // Default safe
-			}
-			c.semaphore = newPoolSemaphore(maxRunspaces, c.config.MaxQueueSize, c.config.Timeout)
-		}
-
-		// Ensure pool uses the correct message ID
-		c.psrpPool.SetMessageID(uint64(c.callID.Current()))
-
-		return nil
-	default:
-		return fmt.Errorf("unknown transport type: %s", state.Transport)
-	}
-}
-
-// SaveState saves the current session state to a file.
-func (c *Client) SaveState(path string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.connected && !c.closed {
-		// If we are just initialized but disconnected, we might still want to save state
-		// if we have enough info (e.g. ShellID/PoolID from previous session)
-	}
-
-	state := &SessionState{
-		PoolID:      c.poolID.String(),
-		SessionID:   c.poolID.String(), // Typically same as PoolID
-		MessageID:   c.callID.Current(),
-		RunspaceID:  "",            // We don't track explicit Runspace ID yet, usually implied by Pool
-		PipelineIDs: []string{},    // pipelines are tracked in runspace pool
-		OutputPaths: c.outputFiles, // Save file recovery paths
-	}
-
-	// Transport specific info
-	if c.config.Transport == TransportHvSocket {
-		state.Transport = "hvsocket"
-		state.VMID = c.config.VMID
-		state.ServiceID = c.config.ConfigurationName // Using config name as ServiceID proxy/context
-	} else {
-		state.Transport = "wsman"
-		if c.backend != nil {
-			state.ShellID = c.backend.ShellID()
-		}
-	}
-
-	// Get active pipelines from PSRP pool if available
-	if c.psrpPool != nil {
-		ids := c.psrpPool.GetActivePipelineIDs()
-		for _, id := range ids {
-			state.PipelineIDs = append(state.PipelineIDs, id.String())
-		}
-	}
-
-	// Serialize to JSON
-	// We use json.MarshalIndent for readability
-	// We write carefully to file
-
-	data, err := json.MarshalIndent(state, "", "  ")
+// CreateWorker creates a new independent client for parallel operations.
+// This ensures each worker runs in its own RunspacePool with its own Authentication Context,
+// avoiding WinRM "Shared Shell" errors and Auth Loop race conditions.
+func (c *Client) CreateWorker() (*Client, error) {
+	worker, err := New(c.hostname, c.config)
 	if err != nil {
-		return fmt.Errorf("marshal state: %w", err)
+		return nil, err
 	}
-
-	// Write to file with restricted permissions (0600)
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return fmt.Errorf("write state file: %w", err)
-	}
-
-	return nil
+	worker.backendFactory = c.backendFactory
+	return worker, nil
 }
 
-// LoadState loads a session state from a file.
-func LoadState(path string) (*SessionState, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read state file: %w", err)
+// CloseIdleConnections closes any idle connections in the underlying transport.
+func (c *Client) CloseIdleConnections() {
+	c.mu.Lock()
+	backend := c.backend
+	c.mu.Unlock()
+
+	if backend == nil {
+		return
 	}
 
-	var state SessionState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("unmarshal state: %w", err)
+	// Dynamic check for CloseIdleConnections support in backend
+	type idleCloser interface {
+		CloseIdleConnections()
 	}
 
-	return &state, nil
-}
-
-// New creates a new PSRP client.
-func New(hostname string, cfg Config) (*Client, error) {
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid config: %w", err)
-	}
-
-	// Build endpoint URL
-	var endpoint string
-	if strings.HasPrefix(hostname, "http://") || strings.HasPrefix(hostname, "https://") {
-		endpoint = hostname
-	} else {
-		scheme := "http"
-		if cfg.UseTLS {
-			scheme = "https"
-		}
-		endpoint = fmt.Sprintf("%s://%s:%d/wsman", scheme, hostname, cfg.Port)
-	}
-
-	// Create transport with auth
-	tr := transport.NewHTTPTransport(
-		transport.WithTimeout(cfg.Timeout),
-		transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify),
-	)
-
-	// Apply authentication
-	creds := auth.Credentials{
-		Username: cfg.Username,
-		Password: cfg.Password,
-		Domain:   cfg.Domain,
-	}
-
-	var authenticator auth.Authenticator
-	switch {
-	case cfg.CustomAuthenticator != nil:
-		authenticator = cfg.CustomAuthenticator
-	case cfg.AuthType == AuthNegotiate:
-		// Try Kerberos first, fall back to NTLM if Kerberos unavailable
-		targetSPN := fmt.Sprintf("HTTP/%s", hostname)
-		krbCfg := auth.KerberosProviderConfig{
-			TargetSPN:    targetSPN,
-			Realm:        cfg.Realm,
-			Krb5ConfPath: cfg.Krb5ConfPath,
-			KeytabPath:   cfg.KeytabPath,
-			CCachePath:   cfg.CCachePath,
-			Credentials:  &creds,
-			UseSSO:       auth.SupportsSSO() && cfg.Username == "",
-		}
-
-		provider, err := auth.NewKerberosProvider(krbCfg)
-		if err != nil {
-			// Kerberos unavailable, fall back to NTLM via Negotiate header
-			// go-ntlmssp Negotiator handles Negotiate header with NTLM
-			authenticator = auth.NewNTLMAuth(creds)
-		} else {
-			authenticator = auth.NewNegotiateAuth(provider)
-		}
-	case cfg.AuthType == AuthNTLM:
-		authenticator = auth.NewNTLMAuth(creds)
-	case cfg.AuthType == AuthKerberos:
-		// Kerberos only - no fallback
-		targetSPN := fmt.Sprintf("HTTP/%s", hostname)
-		krbCfg := auth.KerberosProviderConfig{
-			TargetSPN:    targetSPN,
-			Realm:        cfg.Realm,
-			Krb5ConfPath: cfg.Krb5ConfPath,
-			KeytabPath:   cfg.KeytabPath,
-			CCachePath:   cfg.CCachePath,
-			Credentials:  &creds,
-			UseSSO:       auth.SupportsSSO() && cfg.Username == "",
-		}
-
-		provider, err := auth.NewKerberosProvider(krbCfg)
-		if err != nil {
-			return nil, fmt.Errorf("create kerberos provider: %w", err)
-		}
-		authenticator = auth.NewNegotiateAuth(provider)
-	case cfg.AuthType == AuthBasic:
-		authenticator = auth.NewBasicAuth(creds)
-	default:
-		// Fallback to Negotiate (shouldn't reach here)
-		authenticator = auth.NewNTLMAuth(creds)
-	}
-
-	// Wrap transport with auth
-	tr.Client().Transport = authenticator.Transport(tr.Client().Transport)
-
-	switch cfg.Transport {
-	case TransportHvSocket:
-		// Convert String VMID to UUID
-		if _, err := uuid.Parse(cfg.VMID); err != nil {
-			return nil, fmt.Errorf("invalid vmid: %w", err)
-		}
-		// Create HvSocketBackend
-		// We reuse the pool ID logic inside Connect()? No, pool ID is created in Connect().
-		// But NewHvSocketBackend takes poolID?
-		// Wait, NewHvSocketBackend signature takes poolID.
-		// But in Connect(), we generate poolID for the runspace.New call!
-		// If HvSocketBackend owns the Adapter (which needs pool ID), we should pass it AFTER creation?
-		// Or creating it in Connect()?
-		// NewHvSocketBackend currently takes poolID.
-		// Problem: RunspaceBackend.Init takes `*runspace.Pool`.
-		// `runspace.New` takes `transport`.
-		// `HvSocketBackend` Creates the transport (adapter).
-		// So `HvSocketBackend` creates `Adapter`. Adapter needs `runspaceGUID`.
-		// So `HvSocketBackend` needs `runspaceGUID` (PoolID).
-
-		// This means we must decide PoolID BEFORE creating Backend?
-		// But `Client.Connect` logic:
-		// 1. Create Backend
-		// 2. Connect
-		// 3. Get Transport
-		// 4. Create Pool (generates ID?) -> wait, runspace.New TAKES id.
-		// So we generate ID in Client.Connect before or during.
-
-		// In previous logic (WSMan), Client generates poolID.
-		// So Client should generate PoolID in Connect() and pass it?
-		// But `c.backend` is created in `New` or `Connect`?
-		// In my recent refactor of `Connect`, `c.backend` is created IN `Connect`.
-		// YES.
-
-		// So `New` function in `client.go` should NOT create backend?
-		// Wait, `New` returns `*Client`. `Client` struct has `backend` field.
-		// Currently `New` does NOT create backend. `Connect` does.
-		// But `New` sets `wsman` client.
-
-		// So in `New`, we setup `transport` variable.
-		// But for HvSocket, we don't need `transport` or `wsman` client.
-
-		// So `New` should be lighter?
-		// Existing `New` logic creates `transport.HTTPTransport` and `wsman.NewClient`.
-		// This is WSMan specific.
-
-		// If TransportHvSocket, we don't need HTTP transport.
-		// Refactor `New` to branch.
-
-		return &Client{
-			hostname: hostname,
-			config:   cfg,
-			endpoint: "",
-			// semaphore initialized in Connect/Reconnect to allow state recovery adjustment if needed?
-			// But Execute checks for it. Better initialize here if possible, or lazy init.
-			// Let's initialize here with safe defaults.
-			semaphore:   newPoolSemaphore(cfg.MaxRunspaces, cfg.MaxQueueSize, cfg.Timeout),
-			outputFiles: make(map[string]string),
-			callID:      newCallIDManager(),
-		}, nil
-
-	default: // WSMan
-		// ... existing WSMan setup ...
-		return &Client{
-			hostname:    hostname,
-			config:      cfg,
-			endpoint:    endpoint,
-			transport:   tr,
-			wsman:       wsman.NewClient(endpoint, tr),
-			semaphore:   newPoolSemaphore(cfg.MaxRunspaces, cfg.MaxQueueSize, cfg.Timeout),
-			outputFiles: make(map[string]string),
-			callID:      newCallIDManager(),
-		}, nil
+	if closer, ok := backend.(idleCloser); ok {
+		closer.CloseIdleConnections()
 	}
 }
 
@@ -770,244 +622,106 @@ func (c *Client) Endpoint() string {
 
 // Connect establishes a connection to the remote server.
 func (c *Client) Connect(ctx context.Context) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return errors.New("client is closed")
-	}
-	if c.connected {
-		return nil
+	// Wrap connection logic in Circuit Breaker
+	// If the circuit is open, this will return ErrCircuitOpen immediately.
+	// We use c.circuitBreaker if it exists (it should, initialized in New).
+	// But check for nil just in case (e.g. malformed test setup).
+	if c.circuitBreaker == nil {
+		return c.connectInternal(ctx)
 	}
 
-	// 1. Create Backend
-	// Note: We generate poolID here to pass to backend if needed (HvSocket needs it for Adapter)
-	c.poolID = uuid.New()
-	c.logInfoLocked("Initializing new session with PoolID %s", c.poolID)
-
-	if c.backendFactory != nil {
-		var err error
-		c.backend, err = c.backendFactory()
-		if err != nil {
-			return fmt.Errorf("create backend from factory: %w", err)
-		}
-	} else {
-		switch c.config.Transport {
-		case TransportHvSocket:
-			// Convert VMID
-			vmID, _ := uuid.Parse(c.config.VMID) // Validated in New/Validate but parse again or store in Client?
-			// New was creating Client. Config has string.
-			// We'll parse again.
-
-			c.backend = powershell.NewHvSocketBackend(
-				vmID,
-				c.config.Domain,
-				c.config.Username,
-				c.config.Password,
-				c.config.ConfigurationName,
-				c.poolID,
-			)
-		default: // WSMan
-			// Ensure wsman client is set (it should be from New)
-			if c.wsman == nil {
-				return fmt.Errorf("wsman client not initialized")
-			}
-			backend := powershell.NewWSManBackend(c.wsman, powershell.NewWSManTransport(nil, nil, ""))
-			if c.config.IdleTimeout != "" {
-				backend.SetIdleTimeout(c.config.IdleTimeout)
-			}
-			c.backend = backend
-		}
-	}
-	c.logInfoLocked("Connecting backend...")
-
-	// 2. Connect Backend (Prepare Transport)
-	if err := c.backend.Connect(ctx); err != nil {
-		return fmt.Errorf("connect backend: %w", err)
-	}
-
-	// 3. Get Transport
-	transport := c.backend.Transport()
-
-	// Set Context on transport if it supports it (WSManTransport does)
-	// We need type assertion
-	if t, ok := transport.(*powershell.WSManTransport); ok {
-		t.SetContext(ctx)
-	}
-
-	// 4. Create PSRP Pool
-	// We use the ID we generated earlier
-	c.psrpPool = runspace.New(transport, c.poolID)
-
-	// Propagate logger if configured
-	if c.slogLogger != nil {
-		c.psrpPool.SetSlogLogger(c.slogLogger)
-	} else if os.Getenv("PSRP_DEBUG") != "" || os.Getenv("PSRP_LOG_LEVEL") != "" {
-		// Enable debug logging if PSRP_DEBUG is set (legacy fallback) or PSRP_LOG_LEVEL is set
-		c.psrpPool.EnableDebugLogging()
-	}
-
-	// Configure pool size for concurrent execution
-	// Per MS-PSRP spec, each runspace can only execute one pipeline at a time.
-	// To run multiple pipelines concurrently, we need a pool with multiple runspaces.
-	maxRunspaces := c.config.MaxRunspaces
-	if maxRunspaces == 0 && c.config.MaxConcurrentCommands > 0 {
-		maxRunspaces = c.config.MaxConcurrentCommands
-	}
-	if maxRunspaces <= 0 {
-		maxRunspaces = 1
-	}
-
-	c.psrpPool.SetMinRunspaces(1)
-	c.psrpPool.SetMaxRunspaces(maxRunspaces)
-	c.logInfoLocked("Configured RunspacePool with MaxRunspaces=%d", maxRunspaces)
-
-	// Ensure semaphore matches
-	// If reconnecting, we might already have one. If connecting fresh, we override.
-	// Or we just update existing one? semaphore struct is immutable-ish (channels).
-	// Safest is to recreate if limits changed, but usually config is static.
-	if c.semaphore == nil {
-		c.semaphore = newPoolSemaphore(maxRunspaces, c.config.MaxQueueSize, c.config.Timeout)
-	}
-
-	// 5. Init Backend (Handshake + Shell Creation)
-	// This calls pool.Open() internally after ensuring backend-specific setup (like WSMan Shell creation)
-	if err := c.backend.Init(ctx, c.psrpPool); err != nil {
-		return fmt.Errorf("init backend: %w", err)
-	}
-
-	// 4. Drain Shell Output (RunspacePoolState) to ensure pool is ready
-	// This is critical: if we don't consume the initial Opened state,
-	// subsequent pipeline execution might stall or timeout.
-	// We use a short timeout for this initial drain
-	drainCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	// Perform one Receive on the Shell (empty command ID)
-	// Drain result is discarded - we just need to consume the state message
-	// Note: We need the ShellID from the backend
-	// TODO: Add ShellID() to RunspaceBackend interface? Yes, we did.
-	if wsmanBackend, ok := c.backend.(*powershell.WSManBackend); ok {
-		c.logInfoLocked("Draining initial receive...")
-		if epr := wsmanBackend.EPR(); epr != nil {
-			c.logfLocked("Performing receive on shell EPR...")
-			_, _ = c.wsman.Receive(drainCtx, epr, "")
-			c.logfLocked("Shell receive completed/timed out")
-		}
-	}
-
-	c.connected = true
-
-	// Initialize messageID counter.
-	// WSMan Shell creation sends messages 1 (SESSION_CAPABILITY) and 2 (INIT_RUNSPACEPOOL)
-	// via creationXml. We sync the pool's fragmenter so subsequent messages start at 3.
-	// Initialize messageID counter.
-	// WSMan Shell creation sends messages 1 (SESSION_CAPABILITY) and 2 (INIT_RUNSPACEPOOL)
-	// via creationXml. We sync the pool's fragmenter so subsequent messages start at 3.
-	c.callID.Set(2)
-	c.psrpPool.SetMessageID(2)
-
-	// Initialize semaphore for concurrent command limiting
-	// Note: We already initialized it above in Step 4's logic block.
-	// But let's ensure it's set just in case logic flow changes.
-	if c.semaphore == nil {
-		c.semaphore = newPoolSemaphore(maxRunspaces, c.config.MaxQueueSize, c.config.Timeout)
-	}
-
-	// Start keepalive loop if configured AND supported by the backend.
-	// WSMan uses WS-MAN level keepalive on Receive operations instead.
-	if c.config.KeepAliveInterval > 0 && c.backend.SupportsPSRPKeepalive() {
-		c.logInfoLocked("Starting keepalive loop (Interval: %v)", c.config.KeepAliveInterval)
-		c.startKeepaliveLocked()
-	} else if c.config.KeepAliveInterval > 0 {
-		c.logInfoLocked("PSRP keepalive disabled for this transport (using WS-MAN level keepalive)")
-	} else {
-		c.logInfoLocked("Keepalive disabled")
-	}
-
-	return nil
-}
-
-// Disconnect disconnects the active session without closing it on the server.
-// This is useful for saving state and reconnecting later.
-
-// Close closes the connection to the remote server using the Graceful strategy.
-func (c *Client) Close(ctx context.Context) error {
-	return c.CloseWithStrategy(ctx, CloseStrategyGraceful)
-}
-
-// CloseWithStrategy closes the connection using the specified strategy.
-func (c *Client) CloseWithStrategy(ctx context.Context, strategy CloseStrategy) error {
-	c.logInfo("CloseWithStrategy called (strategy: %v)", strategy)
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil
-	}
-	c.closed = true
-
-	// Stop keepalive loop (signal only)
-	if c.keepAliveDone != nil {
-		close(c.keepAliveDone)
-		c.keepAliveDone = nil
-	}
-
-	// Read fields needed for cleanup
-	pool := c.psrpPool
-	backend := c.backend
-	connected := c.connected
-	c.mu.Unlock()
-
-	// Wait for keepalive goroutine to exit (outside lock)
-	c.keepAliveWg.Wait()
-
-	// Release all semaphore slots?
-	// The semaphore implementation doesn't support "Close", but blocked Acquire calls
-	// that respect context will eventually timeout/cancel.
-	// Those blocked on the semaphore specifically: we don't have a way to unblock them
-	// unless they are checking `c.closed` after acquire, or we close a channel they are watching?
-	// Our `Acquire` only watches context.
-	// It's acceptable for now.
-
-	if strategy == CloseStrategyForce {
-		// For forced close, we just want to ensure local state is cleaned up if possible.
-		// We skip network calls.
-		// However, we might want to tell the runspace pool implementation we are done?
-		// go-psrpcore doesn't expose a "ForceClose" that skips network unless context is cancelled?
-		// We can Simulate cancelled context.
-		// But better to just skip the calls.
-		return nil
-	}
-
-	// Graceful Shutdown
-	// First close the runspace pool (sends RUNSPACEPOOL_STATE=Closed message)
-	if pool != nil {
-		_ = pool.Close(ctx)
-	}
-
-	// Then close the backend (sends transport-level Close and closes connection)
-	if backend != nil && connected {
-		if err := backend.Close(ctx); err != nil {
-			return fmt.Errorf("close backend: %w", err)
-		}
-	}
-
-	return nil
+	return c.circuitBreaker.Execute(func() error {
+		return c.connectInternal(ctx)
+	})
 }
 
 // IsConnected returns true if the client is connected.
 func (c *Client) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.connected && !c.closed
+	return !c.closed && ((c.connected && !c.needsRepair) || c.winrsReady)
 }
 
-// startKeepalive starts the keepalive goroutine if configured.
-// startKeepalive starts the keepalive goroutine if configured.
-func (c *Client) startKeepalive() {
+// State returns the current connection state of the underlying RunspacePool.
+func (c *Client) State() runspace.State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.startKeepaliveLocked()
+	if c.psrpPool == nil {
+		return runspace.StateBeforeOpen
+	}
+	return c.psrpPool.State()
+}
+
+// HealthStatus represents the high-level health of the client connection.
+type HealthStatus string
+
+const (
+	HealthHealthy   HealthStatus = "Healthy"
+	HealthDegraded  HealthStatus = "Degraded"  // Connected but busy or experiencing issues
+	HealthUnhealthy HealthStatus = "Unhealthy" // Disconnected, Broken, or Closed
+	HealthUnknown   HealthStatus = "Unknown"   // Initializing or unknown state
+)
+
+// Health returns the current high-level health status of the client.
+func (c *Client) Health() HealthStatus {
+	c.mu.Lock()
+	pool, connected, closed := c.psrpPool, c.connected && !c.needsRepair, c.closed
+	c.mu.Unlock()
+	if closed || (!connected && pool != nil && pool.State() != runspace.StateBeforeOpen) {
+		return HealthUnhealthy
+	}
+	if pool == nil {
+		return HealthUnknown
+	}
+
+	state := pool.State()
+	switch state {
+	case runspace.StateOpened:
+		// For backends without dispatch loops (WSMan), availability tracking doesn't apply.
+		// If the pool is Opened, it's healthy.
+		// For backends with dispatch loops (HvSocket), check availability.
+		c.mu.Lock()
+		backend := c.backend
+		c.mu.Unlock()
+
+		if backend != nil && !backend.SupportsPSRPKeepalive() {
+			// WSMan: Opened = Healthy (availability not tracked via dispatch loop)
+			return HealthHealthy
+		}
+
+		// HvSocket: Check availability
+		// If AvailableRunspaces > 0, we can accept new commands immediately.
+		// If 0, we are busy (Degraded).
+		count := pool.AvailableRunspaces()
+		if count > 0 {
+			return HealthHealthy
+		}
+		return HealthDegraded
+	case runspace.StateBeforeOpen, runspace.StateOpening, runspace.StateConnecting:
+		return HealthUnknown
+	default: // Closed, Broken, disconnected
+		return HealthUnhealthy
+	}
+}
+
+// RunspaceUtilization returns the current runspace pool utilization statistics.
+// Returns (available, total) where:
+//   - available: runspaces ready for new pipelines
+//   - total: maximum runspaces configured for this pool
+//
+// For HvSocket backends, availability is tracked via RUNSPACE_AVAILABILITY messages.
+// For WSMan backends, availability tracking is not supported (always returns 0, total).
+func (c *Client) RunspaceUtilization() (available, total int) {
+	c.mu.Lock()
+	pool := c.psrpPool
+	c.mu.Unlock()
+
+	if pool == nil {
+		return 0, 0
+	}
+
+	available, total = pool.RunspaceUtilization()
+	return available, total
 }
 
 // startKeepaliveLocked starts the keepalive goroutine (caller must hold c.mu).
@@ -1023,19 +737,6 @@ func (c *Client) startKeepaliveLocked() {
 
 	c.keepAliveDone = make(chan struct{})
 	c.keepAliveWg.Add(1)
-
-	// Log must use locked version since we hold the lock
-	// But logInfoLocked expects to be called with lock held, which matches.
-	// Wait, logInfoLocked just calls slog which is thread safe?
-	// Let's check logInfoLocked implementation.
-	// It accesses c.slogLogger which is protected by mu?
-	// Yes.
-
-	// However, we want to log OUTSIDE the lock to avoid blocking logging?
-	// No, we are inside the lock. We should use logInfoLocked.
-	// But wait, the original startKeepalive logged "Starting keepalive loop" OUTSIDE the lock.
-	// We can log inside.
-	c.logInfoLocked("Starting keepalive loop logic (interval: %v)", interval)
 
 	go c.keepaliveLoop(interval)
 }
@@ -1069,7 +770,7 @@ func (c *Client) keepaliveLoop(interval time.Duration) {
 		c.mu.Lock()
 		doneCh := c.keepAliveDone
 		pool := c.psrpPool
-		poolID := c.poolID
+
 		c.mu.Unlock()
 
 		if doneCh == nil {
@@ -1089,15 +790,11 @@ func (c *Client) keepaliveLoop(interval time.Duration) {
 			// We use a short timeout so we don't block forever
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 
-			// Send GET_AVAILABLE_RUNSPACES
-			// We use a CallID of 1 for keepalives
-			msg := messages.NewGetAvailableRunspaces(poolID, 1)
-
-			// We call pool.SendMessage directly
+			// Send Keepalive (GET_AVAILABLE_RUNSPACES)
+			// This maintains the session and ensures connectivity.
 			c.logf("Sending Keepalive (GET_AVAILABLE_RUNSPACES)")
-			if err := pool.SendMessage(ctx, msg); err != nil {
-				c.logWarn("Keepalive failed: %v", err)
-				// TODO: consider emitting an event or checking if connection is dead
+			if err := pool.SendGetAvailableRunspaces(ctx); err != nil {
+				c.logWarn("Keepalive failed (%T)", err)
 			}
 			cancel()
 		}
@@ -1135,492 +832,6 @@ type Result struct {
 	HadErrors bool
 }
 
-// Execute runs a PowerShell script on the remote server.
-// The script can be any valid PowerShell code.
-// Returns the output and any errors from execution.
-// Execute runs a PowerShell script on the remote server.
-// The script can be any valid PowerShell code.
-// Returns the output and any errors from execution.
-func (c *Client) Execute(ctx context.Context, script string) (*Result, error) {
-	c.logInfo("Execute called: '%s'", script)
-
-	// Delegate to ExecuteStream
-	streamResult, err := c.ExecuteStream(ctx, script)
-	if err != nil {
-		return nil, err
-	}
-
-	// Wait for results
-	// We need to consume the streams to populate the Result struct.
-	// But ExecuteStream returns channels. We can use a helper or do it here.
-
-	var (
-		output      []interface{}
-		errorsList  []interface{} // Rename to avoid conflict with errors package
-		warnings    []interface{}
-		verbose     []interface{}
-		debug       []interface{}
-		progress    []interface{}
-		information []interface{}
-	)
-
-	// Consumer loop
-	var wg sync.WaitGroup
-	wg.Add(7)
-
-	collect := func(ch <-chan *messages.Message, target *[]interface{}) {
-		defer wg.Done()
-		for msg := range ch {
-			if msg == nil {
-				continue
-			}
-			// Deserialize Payload
-			deser := serialization.NewDeserializer()
-			results, err := deser.Deserialize(msg.Data)
-			// defer deser.Close() // Can't defer inside loop
-			if err != nil {
-				// We can't return error from goroutine easily, log or append to string error list?
-				// For now just append the error object itself if possible or ignore bad objects?
-				continue
-			}
-			*target = append(*target, results...)
-		}
-	}
-
-	// Consume all channels
-	// Note: We need to pass valid pointers to slices.
-	// Slices are pointers effectively, but appending creates new slice headers.
-	// So we need pointer to slice.
-	// But `collect` takes `*[]interface{}`.
-
-	// Output
-	go collect(streamResult.Output, &output)
-
-	// Errors (special handling: messages.Message for Error might contain ErrorRecord or Exception)
-	go collect(streamResult.Errors, &errorsList)
-
-	go collect(streamResult.Warnings, &warnings)
-	go collect(streamResult.Verbose, &verbose)
-	go collect(streamResult.Debug, &debug)
-	go collect(streamResult.Progress, &progress)
-	go collect(streamResult.Information, &information)
-
-	// Wait for pipeline to finish and streams to close
-	runErr := streamResult.Wait()
-	wg.Wait()
-
-	// Check if there were errors
-	hadErrors := runErr != nil || len(errorsList) > 0
-
-	// If pipeline failed (runErr) and no error records were received, append the error message
-	if runErr != nil && len(errorsList) == 0 {
-		errorsList = append(errorsList, runErr.Error())
-	}
-
-	return &Result{
-		Output:      output,
-		Errors:      errorsList,
-		Warnings:    warnings,
-		Verbose:     verbose,
-		Debug:       debug,
-		Progress:    progress,
-		Information: information,
-		HadErrors:   hadErrors,
-	}, nil
-}
-
-// startPipeline creates, prepares, and invokes a pipeline.
-// It returns the pipeline, the transport (for reading output), and a cleanup function.
-// Caller is responsible for handling the transport (e.g. starting receive loop) and calling cleanup.
-func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pipeline, io.Reader, func(), error) {
-	c.mu.Lock()
-	if !c.connected {
-		c.mu.Unlock()
-		return nil, nil, nil, errors.New("client not connected")
-	}
-	if c.closed {
-		c.mu.Unlock()
-		return nil, nil, nil, errors.New("client is closed")
-	}
-	psrpPool := c.psrpPool
-	backend := c.backend
-	callID := c.callID
-	c.mu.Unlock()
-
-	// Create pipeline
-	psrpPipeline, err := psrpPool.CreatePipeline(script)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create pipeline: %w", err)
-	}
-
-	// Prepare payload
-	msgID := uint64(callID.Next())
-	createPipelineData, err := psrpPipeline.GetCreatePipelineDataWithID(msgID)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("get create pipeline data: %w", err)
-	}
-	payload := base64.StdEncoding.EncodeToString(createPipelineData)
-
-	// Prepare backend (retry loop for NTLM)
-	var pipelineTransport io.Reader
-	var cleanupBackend func()
-
-	c.cmdMu.Lock()
-	defer c.cmdMu.Unlock()
-
-	for i := 0; i < 3; i++ {
-		pipelineTransport, cleanupBackend, err = backend.PreparePipeline(ctx, psrpPipeline, payload)
-		if err != nil {
-			if errors.Is(err, transport.ErrUnauthorized) {
-				continue
-			}
-			return nil, nil, nil, fmt.Errorf("prepare pipeline: %w", err)
-		}
-
-		// Invoke pipeline
-		if err = psrpPipeline.Invoke(ctx); err != nil {
-			cleanupBackend()
-			if errors.Is(err, transport.ErrUnauthorized) {
-				continue
-			}
-			return nil, nil, nil, fmt.Errorf("invoke pipeline: %w", err)
-		}
-		return psrpPipeline, pipelineTransport, cleanupBackend, nil
-	}
-	return nil, nil, nil, fmt.Errorf("failed to start pipeline after retries due to transport error")
-}
-
-// ExecuteAsync starts a PowerShell script execution but returns immediately without waiting
-// for output. Returns the CommandID (PipelineID) for later recovery of output.
-// This is useful for starting long-running commands and then disconnecting.
-func (c *Client) ExecuteAsync(ctx context.Context, script string) (string, error) {
-	c.mu.Lock()
-	transportType := c.config.Transport
-	c.mu.Unlock()
-
-	if transportType == TransportHvSocket {
-		return c.executeAsyncHvSocket(ctx, script)
-	}
-
-	// Standard (WSMan) Async Execution
-	// We start the pipeline but do NOT start receiving loop, allowing output to buffer on server
-	// or simply be ignored until later recovery/reconnection.
-	psrpPipeline, _, _, err := c.startPipeline(ctx, script)
-	if err != nil {
-		return "", err
-	}
-
-	return psrpPipeline.ID().String(), nil
-}
-
-// executeAsyncHvSocket handles detached execution for HvSocket.
-func (c *Client) executeAsyncHvSocket(ctx context.Context, script string) (string, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return "", errors.New("client is closed")
-	}
-	psrpPool := c.psrpPool
-	c.mu.Unlock()
-
-	fileID := uuid.New().String()
-	// We use $env:TEMP which resolves to the user's temp dir on the server.
-	hvSocketFile := fmt.Sprintf(`$env:TEMP\psrp_out_%s.xml`, fileID)
-
-	// Create inner script that runs user command, exports output, and creates a completion marker
-	innerScript := fmt.Sprintf(`$p="%s"; try { & { %s } 2>&1 | Export-Clixml -Path $p -Depth 2 } finally { New-Item "${p}_done" -ItemType File -Force }`, hvSocketFile, script)
-
-	// Encode inner script for -EncodedCommand
-	encodedInner := encodePowerShellScript(innerScript)
-
-	// Run via WMI (Win32_Process)
-	scriptToRun := fmt.Sprintf(`Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = "powershell.exe -NoProfile -NonInteractive -EncodedCommand %s" } | Out-Null`, encodedInner)
-
-	psrpPipeline, err := psrpPool.CreatePipeline(scriptToRun)
-	if err != nil {
-		return "", fmt.Errorf("create pipeline: %w", err)
-	}
-
-	c.mu.Lock()
-	if c.outputFiles == nil {
-		c.outputFiles = make(map[string]string)
-	}
-	c.outputFiles[psrpPipeline.ID().String()] = hvSocketFile
-	c.mu.Unlock()
-
-	// Invoke the pipeline (Ensure it uses startPipeline logic or manual?)
-	// Manual here because WMI logic is special?
-	// Actually, `startPipeline` does everything we need (Create+Prepare+Invoke).
-	// But `scriptToRun` is different. can we use `startPipeline`?
-	// `startPipeline` calls `backend.PreparePipeline`. For HvSocket it's a no-op returning nil.
-	// So YES, we can use `startPipeline`!
-	// Wait, `startPipeline` creates the pipeline from `script` argument.
-	// We are creating pipeline from `scriptToRun`.
-	// So we can wrap `startPipeline`?
-	// But `startPipeline` assumes `script` is the one to create in CreatePipeline.
-	// So:
-
-	// We can't easily reuse `startPipeline` here because we need to register `outputFiles` *before* Invoke?
-	// Actually we registered `outputFiles` before Invoke in original code.
-	// If we use `startPipeline`, Invoke happens inside.
-	// Is it safe to register `outputFiles` after Invoke?
-	// As long as we do it before we return or disconnect, yes.
-	// But `ExecuteAsync` for HvSocket waits for WMI launcher.
-
-	// Let's keep manual logic for HvSocket to avoid regressions, just extract it.
-
-	msgID := uint64(c.callID.Next())
-	createPipelineData, err := psrpPipeline.GetCreatePipelineDataWithID(msgID)
-	if err != nil {
-		return "", fmt.Errorf("get create pipeline data: %w", err)
-	}
-	payload := base64.StdEncoding.EncodeToString(createPipelineData)
-
-	// Prepare & Invoke
-	// For HvSocket, Prepare is minimal, Invoke sends the message.
-	c.cmdMu.Lock()
-	_, _, err = c.backend.PreparePipeline(ctx, psrpPipeline, payload)
-	c.cmdMu.Unlock()
-	if err != nil {
-		return "", fmt.Errorf("prepare detached pipeline: %w", err)
-	}
-
-	if err := psrpPipeline.Invoke(ctx); err != nil {
-		return "", fmt.Errorf("invoke detached launcher: %w", err)
-	}
-
-	// Wait synchronously for the WMI launcher to finish
-	var errOutput []string
-	var wg sync.WaitGroup
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	wg.Add(6)
-	// Drain loops
-	drain := func(ch <-chan *messages.Message) {
-		defer wg.Done()
-		for {
-			select {
-			case _, ok := <-ch:
-				if !ok {
-					return
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-	go drain(psrpPipeline.Output())
-	go drain(psrpPipeline.Warning())
-	go drain(psrpPipeline.Verbose())
-	go drain(psrpPipeline.Debug())
-	go drain(psrpPipeline.Progress())
-	go drain(psrpPipeline.Information())
-
-	// Capture errors
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case err, ok := <-psrpPipeline.Error():
-				if !ok {
-					return
-				}
-				errOutput = append(errOutput, fmt.Sprintf("%v", err))
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	wg.Wait()
-
-	if err := psrpPipeline.Wait(); err != nil || len(errOutput) > 0 {
-		return "", fmt.Errorf("failed to launch detached process: %v (errors: %v)", err, errOutput)
-	}
-	return psrpPipeline.ID().String(), nil
-}
-
-// runPipelineReceive runs a per-pipeline receive loop.
-// It reads PSRP fragments from the pipeline-specific transport and feeds them to the pipeline.
-// This is used by WSMan where each command has its own stdout stream.
-//
-// (Fork patch: the two pl.Fail(ctx.Err()) calls below. Upstream only returns on
-// cancellation, which leaves the pipeline non-terminal and hangs Execute's
-// ctx-less pipeline.Wait() forever after Ctrl-C.)
-func (c *Client) runPipelineReceive(ctx context.Context, transport io.Reader, pl *pipeline.Pipeline) {
-	// Read PSRP fragments from the transport and feed them to the pipeline
-	// Fragment format: ObjectId (8 bytes) + FragmentId (8 bytes) + Flags (1 byte) + BlobLength (4 bytes) + Blob
-	for {
-		// Check if context cancelled or pipeline done
-		select {
-		case <-ctx.Done():
-			// Ctrl-C cancelled the command. We terminated it out-of-band (WSMan
-			// Signal), which produces no clean PSRP completion, so mark the
-			// pipeline failed here — otherwise pl.Wait() (which takes no context)
-			// blocks forever and the shell hangs after the command is killed.
-			pl.Fail(ctx.Err())
-			return
-		case <-pl.Done():
-			return
-		default:
-		}
-
-		// Read fragment header (21 bytes: ObjectId=8, FragmentId=8, Flags=1, BlobLength=4)
-		header := make([]byte, 21)
-		if _, err := io.ReadFull(transport, header); err != nil {
-			if ctx.Err() != nil {
-				pl.Fail(ctx.Err()) // cancelled mid-read: complete the pipeline (see above)
-			} else if err != io.EOF {
-				pl.Fail(fmt.Errorf("read fragment header: %w", err))
-			}
-			// io.EOF is the command completing normally; the pipeline reaches its
-			// terminal state from the fragments already delivered, so just stop.
-			return
-		}
-
-		// Parse blob length from last 4 bytes (big-endian)
-		blobLen := int(header[17])<<24 | int(header[18])<<16 | int(header[19])<<8 | int(header[20])
-
-		// Read blob data
-		var blob []byte
-		if blobLen > 0 {
-			blob = make([]byte, blobLen)
-			if _, err := io.ReadFull(transport, blob); err != nil {
-				// Same handling as the fragment-header read above: on Ctrl-C
-				// cancellation, complete the pipeline so pl.Wait() unblocks; EOF
-				// is normal completion; anything else is a real failure.
-				if ctx.Err() != nil {
-					pl.Fail(ctx.Err())
-				} else if err != io.EOF {
-					pl.Fail(fmt.Errorf("read fragment blob: %w", err))
-				}
-				return
-			}
-		}
-
-		// Parse the PSRP message from the fragment
-		// Fragment flags: bit 0 = start, bit 1 = end
-		flags := header[16]
-		isStart := flags&1 != 0
-		isEnd := flags&2 != 0
-
-		if isStart {
-			c.fragmentBuffer.Reset()
-		}
-		c.fragmentBuffer.Write(blob)
-
-		if isEnd {
-			// Full message collected
-
-			// Parse and dispatch
-			msg, err := messages.Decode(c.fragmentBuffer.Bytes())
-			if err != nil {
-				pl.Fail(fmt.Errorf("decode message: %w", err))
-				return
-			}
-
-			if err := pl.HandleMessage(msg); err != nil {
-				pl.Fail(fmt.Errorf("handle message: %w", err))
-				return
-			}
-			// Reset buffer to free memory (optional, but good practice)
-			c.fragmentBuffer.Reset()
-		}
-	}
-}
-
-// StopPipelines terminates every command currently running in this session's
-// shell, by enumerating the shell's commands and sending each a WSMan
-// signal/terminate.
-//
-// (Fork patch, like CustomAuthenticator.) Cancelling the context passed to
-// Execute only abandons the *client side* of the wait: the pipeline keeps running
-// on the target, and because a pool with MaxRunspaces=1 has just the one
-// runspace, every later command queues behind it. An interactive shell needs
-// Ctrl-C to actually stop the remote work, so it needs this.
-func (c *Client) StopPipelines(ctx context.Context) error {
-	c.mu.Lock()
-	w := c.wsman
-	backend := c.backend
-	pool := c.psrpPool
-	c.mu.Unlock()
-
-	if w == nil || backend == nil {
-		return errors.New("not connected")
-	}
-	wsmanBackend, ok := backend.(*powershell.WSManBackend)
-	if !ok {
-		return errors.New("stopping pipelines is only supported on the WSMan transport")
-	}
-	epr := wsmanBackend.EPR()
-	if epr == nil {
-		return errors.New("no shell endpoint reference")
-	}
-	shellID := wsmanBackend.ShellID()
-	if shellID == "" {
-		return errors.New("no shell id")
-	}
-
-	// The terminate MUST go over the SAME connection/session that owns the shell.
-	// WinRM locks a WinRS shell to its owning client; a Signal from any other
-	// connection is rejected with "The WinRS shell instance is currently connected
-	// to a different client" (w:InternalError). So this runs on the shared primary
-	// transport (c.wsman), not a dedicated one. That transport is a single
-	// connection serialized by a mutex held by the running command's Receive, so
-	// this blocks until that Receive yields — bounded because the receive poll is
-	// capped below the shell's stop timeout, and Go's mutex starvation mode hands
-	// the connection to this waiter before the next poll re-grabs it.
-	//
-	// Prefer the pipeline IDs the pool already tracks: the WSMan CommandId is the
-	// pipeline's ID uppercased (WSManBackend.PreparePipeline), so we can Signal
-	// directly and skip a remote Enumerate. That matters for timing — an Enumerate
-	// would cost a *second* mutex acquisition, and with the receive loop barging
-	// in between the two it blows the stop budget (the observed failure). Fall
-	// back to Enumerate only when the pool tracks nothing.
-	var ids []string
-	if pool != nil {
-		for _, id := range pool.GetActivePipelineIDs() {
-			ids = append(ids, strings.ToUpper(id.String()))
-		}
-	}
-	if len(ids) == 0 {
-		var err error
-		if ids, err = w.EnumerateCommands(ctx, shellID); err != nil {
-			// EnumerateCommands already labels this "enumerate commands: ...".
-			return err
-		}
-	}
-
-	var firstErr error
-	for _, id := range ids {
-		err := w.Signal(ctx, epr, id, wsman.SignalTerminate)
-		if err == nil || isCommandGone(err) {
-			// Terminated, or already completed/terminated — either way the
-			// command is no longer running, which is the goal.
-			continue
-		}
-		if firstErr == nil {
-			firstErr = fmt.Errorf("signal terminate %s: %w", id, err)
-		}
-	}
-	return firstErr
-}
-
-// isCommandGone reports whether a terminate failed only because the command no
-// longer exists — it already completed or was already terminated between finding
-// its id and signalling it. That is the outcome StopPipelines wants, so it is not
-// surfaced as an error. WinRM reports it as w:InvalidSelectors, fault code
-// 2150858843 ("a command identifier that does not exist").
-func isCommandGone(err error) bool {
-	s := err.Error()
-	return strings.Contains(s, "2150858843") ||
-		strings.Contains(s, "command identifier that does not exist") ||
-		strings.Contains(s, "has completed execution")
-}
-
 // ShellID returns the identifier of the underlying shell.
 // Returns empty string if not connected.
 func (c *Client) ShellID() string {
@@ -1630,96 +841,6 @@ func (c *Client) ShellID() string {
 		return ""
 	}
 	return c.backend.ShellID()
-}
-
-// Disconnect disconnects from the remote session without closing it.
-// The session remains running on the server and can be reconnected to later.
-// Note: This only works if the backend supports it (WSMan) or via dirty PSRP disconnect (HvSocket).
-func (c *Client) Disconnect(ctx context.Context) error {
-	c.logInfo("Disconnect called")
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// Check if backend supports Disconnect (WSMan)
-	if wsmanBackend, ok := c.backend.(*powershell.WSManBackend); ok {
-		if err := wsmanBackend.Disconnect(ctx); err != nil {
-			return err
-		}
-		c.connected = false
-		return nil
-	}
-
-	// For other transports (HvSocket), use PSRP-level disconnect (close transport without Close message)
-	if c.psrpPool != nil {
-		if err := c.psrpPool.Disconnect(); err != nil {
-			return err
-		}
-		c.connected = false
-		// c.backend = nil // Keep backend if needed? No, backend is dead.
-		return nil
-	}
-
-	return fmt.Errorf("disconnect not supported on this transport or not connected")
-}
-
-// Reconnect connects to an existing disconnected shell.
-// usage: client.Reconnect(ctx, shellID)
-func (c *Client) Reconnect(ctx context.Context, shellID string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	// 1. Ensure backend is initialized (but not opened)
-	if c.backend == nil {
-		switch c.config.Transport {
-		case TransportHvSocket:
-			return fmt.Errorf("reconnect not supported on HvSocket transport")
-		default: // WSMan
-			if c.wsman == nil {
-				return fmt.Errorf("wsman client not initialized")
-			}
-			c.backend = powershell.NewWSManBackend(c.wsman, powershell.NewWSManTransport(nil, nil, ""))
-		}
-	}
-
-	// 2. Call Reattach on the backend
-	if c.psrpPool == nil {
-		// Do NOT overwrite c.poolID with uuid.New() here.
-		// It is initialized in New() and potentially updated via SetPoolID().
-		// We must use the correct PoolID for reconnection.
-
-		// We need the transport from the backend
-		transport := c.backend.Transport()
-		if t, ok := transport.(*powershell.WSManTransport); ok {
-			t.SetContext(ctx)
-		}
-		c.psrpPool = runspace.New(transport, c.poolID)
-		if os.Getenv("PSRP_DEBUG") != "" {
-			c.psrpPool.EnableDebugLogging()
-		}
-	}
-
-	if err := c.backend.Reattach(ctx, c.psrpPool, shellID); err != nil {
-		return fmt.Errorf("backend reattach: %w", err)
-	}
-	c.connected = true
-
-	// Sync message ID (SessionCapability=1, ConnectRunspacePool=2 were sent)
-	c.callID.Set(2)
-	c.psrpPool.SetMessageID(2)
-
-	// Initialize semaphore for concurrent command limiting (same as Connect)
-	if c.semaphore == nil {
-		maxRunspaces := c.config.MaxRunspaces
-		if maxRunspaces == 0 && c.config.MaxConcurrentCommands > 0 {
-			maxRunspaces = c.config.MaxConcurrentCommands
-		}
-		if maxRunspaces <= 0 {
-			maxRunspaces = 1 // Default safe
-		}
-		c.semaphore = newPoolSemaphore(maxRunspaces, c.config.MaxQueueSize, c.config.Timeout)
-	}
-
-	return nil
 }
 
 // SetSessionID sets the WSMan SessionID (useful for testing session persistence).
@@ -1742,296 +863,13 @@ func (c *Client) PoolID() string {
 func (c *Client) SetPoolID(poolID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	id, err := uuid.Parse(poolID)
+	if c.connected || c.setupCancel != nil || c.closed {
+		return errors.New("cannot change pool ID after setup begins")
+	}
+	id, err := parseID(poolID)
 	if err != nil {
 		return err
 	}
 	c.poolID = id
 	return nil
-}
-
-// DisconnectedPipeline represents a pipeline within a disconnected session.
-type DisconnectedPipeline struct {
-	CommandID string
-}
-
-// DisconnectedSession represents a disconnected PowerShell session that can be reconnected.
-type DisconnectedSession struct {
-	ShellID   string
-	Name      string
-	State     string
-	Owner     string
-	Pipelines []DisconnectedPipeline
-}
-
-// ListDisconnectedSessions queries the server for disconnected shells and their pipelines.
-func (c *Client) ListDisconnectedSessions(ctx context.Context) ([]DisconnectedSession, error) {
-	c.mu.Lock()
-	wClient := c.wsman
-	c.mu.Unlock()
-
-	if wClient == nil {
-		return nil, fmt.Errorf("list sessions not supported on this transport")
-	}
-
-	// Get shells
-	shells, err := wClient.Enumerate(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("enumerate shells: %w", err)
-	}
-
-	// Filter out current shell from list
-	var currentShellID string
-	if c.backend != nil {
-		currentShellID = c.backend.ShellID()
-	}
-
-	// Build sessions with their pipelines
-	var sessions []DisconnectedSession
-	for _, shell := range shells {
-		// Skip our own session
-		if currentShellID != "" && strings.EqualFold(shell.ShellID, currentShellID) {
-			continue
-		}
-
-		session := DisconnectedSession{
-			ShellID: shell.ShellID,
-			Name:    shell.Name,
-			State:   shell.State,
-			Owner:   shell.Owner,
-		}
-
-		// Get pipelines for this shell
-		commandIDs, err := wClient.EnumerateCommands(ctx, shell.ShellID)
-		if err == nil && len(commandIDs) > 0 {
-			for _, cmdID := range commandIDs {
-				session.Pipelines = append(session.Pipelines, DisconnectedPipeline{CommandID: cmdID})
-			}
-		}
-
-		sessions = append(sessions, session)
-	}
-
-	return sessions, nil
-}
-
-// RemoveDisconnectedSession deletes a disconnected session on the server.
-func (c *Client) RemoveDisconnectedSession(ctx context.Context, session DisconnectedSession) error {
-	c.mu.Lock()
-	wClient := c.wsman
-	c.mu.Unlock()
-
-	if wClient == nil {
-		return fmt.Errorf("remove session not supported on this transport")
-	}
-
-	// Construct EndpointReference for the session
-	epr := &wsman.EndpointReference{
-		ResourceURI: wsman.ResourceURIPowerShell, // Default to PowerShell URI
-		Selectors: []wsman.Selector{
-			{Name: "ShellId", Value: session.ShellID},
-		},
-	}
-
-	// Try to Signal Terminate first (to force close connected sessions)
-	// We ignore errors here because the session might already be broken or not support signal
-	_ = wClient.Signal(ctx, epr, "", "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate")
-
-	if err := wClient.Delete(ctx, epr); err != nil {
-		// If the shell is not found, it means it's already gone/closed (possibly by the Signal above).
-		// We treat this as success.
-		// Error code 2150858843 = "The request for the Windows Remote Shell with ShellId ... failed because the shell was not found"
-		if strings.Contains(err.Error(), "2150858843") || strings.Contains(err.Error(), "shell was not found") {
-			return nil
-		}
-		return fmt.Errorf("delete session: %w", err)
-	}
-
-	return nil
-}
-
-// RecoverPipelineOutput retrieves buffered output from a disconnected pipeline.
-// This reconnects to the shell and receives any output that was buffered before disconnect.
-func (c *Client) RecoverPipelineOutput(ctx context.Context, shellID, commandID string) (*Result, error) {
-
-	// 1. Reconnect if sending new command/connecting to shell
-	// Note: If we just called ReconnectSession (which sets c.connected=true for HvSocket),
-	// we should SKIP c.Reconnect() because c.Reconnect() logic is WSMan specific or might be redundant.
-	c.mu.Lock()
-	alreadyConnected := c.connected && c.psrpPool != nil
-	c.mu.Unlock()
-
-	if !alreadyConnected {
-		if err := c.Reconnect(ctx, shellID); err != nil {
-			return nil, fmt.Errorf("reconnect: %w", err)
-		}
-	} else {
-		// Verify pool is open logic is handled by AdoptPipeline check later
-	}
-
-	// 2. File-Based Recovery (HvSocket)
-	c.mu.Lock()
-	recoveryFile, hasRecoveryFile := c.outputFiles[commandID]
-	c.mu.Unlock()
-
-	if hasRecoveryFile {
-		// We use the new session to Import the CLIXML file and emit it.
-		// We poll for the '_done' marker file to ensure specific independent process has finished.
-		// Loop checks every 500ms. Context cancellation handles timeout.
-		script := fmt.Sprintf(`
-			$f="%s"
-			$d="${f}_done"
-			while (-not (Test-Path $d)) { Start-Sleep -Milliseconds 500 }
-			if (Test-Path $f) {
-				Import-Clixml -Path $f
-				Remove-Item -Path $f -Force -ErrorAction SilentlyContinue
-			}
-			Remove-Item $d -Force -ErrorAction SilentlyContinue
-		`, recoveryFile)
-		return c.Execute(ctx, script)
-	}
-
-	c.mu.Lock()
-	backend := c.backend
-	psrpPool := c.psrpPool
-	wsmanClient := c.wsman
-	c.mu.Unlock()
-
-	if backend == nil || psrpPool == nil {
-		return nil, fmt.Errorf("not connected")
-	}
-
-	// Helper to collect results (reused from Execute logic)
-	collectResults := func(pl *pipeline.Pipeline) (*Result, error) {
-		var (
-			output    []interface{}
-			errOutput []interface{}
-			hadErrors bool
-			wg        sync.WaitGroup
-			mu        sync.Mutex
-		)
-
-		drainChannel := func(ch <-chan *messages.Message, dest *[]interface{}, markError bool) {
-			defer wg.Done()
-			for msg := range ch {
-				if markError {
-					mu.Lock()
-					hadErrors = true
-					mu.Unlock()
-				}
-				deser := serialization.NewDeserializer()
-				results, err := deser.Deserialize(msg.Data)
-				deser.Close()
-				if err != nil {
-					*dest = append(*dest, string(msg.Data))
-					continue
-				}
-				*dest = append(*dest, results...)
-			}
-		}
-
-		// We only collect output and errors for recovery for now (to match WSMan simple recovery),
-		// but we drain others to prevent blocking
-		drainVoid := func(ch <-chan *messages.Message) {
-			defer wg.Done()
-			for range ch {
-			}
-		}
-
-		wg.Add(7)
-		go drainChannel(pl.Output(), &output, false)
-		go drainChannel(pl.Error(), &errOutput, true)
-		go drainVoid(pl.Warning())
-		go drainVoid(pl.Verbose())
-		go drainVoid(pl.Debug())
-		go drainVoid(pl.Progress())
-		go drainVoid(pl.Information())
-
-		wg.Wait()
-
-		if err := pl.Wait(); err != nil {
-			hadErrors = true
-			if len(errOutput) == 0 {
-				errOutput = append(errOutput, err.Error())
-			}
-		}
-
-		return &Result{
-			Output:    output,
-			Errors:    errOutput,
-			HadErrors: hadErrors,
-		}, nil
-	}
-
-	// 1. WSMan Specific Path
-	if wsmanBackend, ok := backend.(*powershell.WSManBackend); ok && wsmanClient != nil {
-		// Use existing WSMan pulled-based recovery if preferred, OR switch to AdoptPipeline if WSManTransport supports it.
-		// For now, keep legacy WSMan recovery for stability if it works for the user (user is likely HvSocket).
-		// BUT the user might use WSMan too.
-		// The existing WSMan logic uses 'wsman.Receive' which is raw WSMan.
-		// Let's keep it for WSMan backend.
-		epr := wsmanBackend.EPR()
-		if epr != nil {
-			// .. existing WSMan logic ...
-			// Copy-paste existing logic here or assume it's better to use the new AdoptPipeline approach for EVERYTHING?
-			// The new AdoptPipeline approach depends on PSRP messages arriving via the Transport.
-			// WSManTransport in go-psrp might NOT be sending messages to the pool if we bypass it with wsman.Receive.
-			// So we MUST keep legacy logic for WSMan unless we refactor WSMan backend significantly.
-
-			var output []interface{}
-			var errOutput []interface{}
-
-			// Poll for output until done
-			for {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				default:
-				}
-
-				result, err := wsmanClient.Receive(ctx, epr, commandID)
-				if err != nil {
-					return nil, fmt.Errorf("receive output: %w", err)
-				}
-
-				if len(result.Stdout) > 0 {
-					deser := serialization.NewDeserializer()
-					results, err := deser.Deserialize(result.Stdout)
-					deser.Close()
-					if err != nil {
-						output = append(output, string(result.Stdout))
-					} else {
-						output = append(output, results...)
-					}
-				}
-				if result.Done {
-					break
-				}
-			}
-			return &Result{Output: output, Errors: errOutput}, nil
-		}
-	}
-
-	// 2. Generic PSRP Path (HvSocket / OutOfProc)
-	// Create a pipeline object with the specific ID and adopt it
-	cmdUUID, err := uuid.Parse(commandID)
-	if err != nil {
-		return nil, fmt.Errorf("invalid command id: %w", err)
-	}
-
-	// Create new pipeline attached to pool with specific ID
-	pl := pipeline.NewWithID(psrpPool, c.poolID, cmdUUID)
-
-	// Register with pool
-	if err := psrpPool.AdoptPipeline(pl); err != nil {
-		return nil, fmt.Errorf("adopt pipeline: %w", err)
-	}
-
-	// Ensure dispatch loop is running (safe to call multiple times)
-	// For HvSocket reconnection, Reattach calls pool.Connect which starts it.
-	// But just in case:
-	psrpPool.StartDispatchLoop()
-
-	// Wait/Drain
-	return collectResults(pl)
 }

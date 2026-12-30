@@ -27,6 +27,9 @@ const (
 	// NsEnumeration is the WS-Enumeration namespace.
 	NsEnumeration = "http://schemas.xmlsoap.org/ws/2004/09/enumeration"
 
+	// NsEventing is the WS-Eventing namespace.
+	NsEventing = "http://schemas.xmlsoap.org/ws/2004/08/eventing"
+
 	// NsXsi is the XML Schema Instance namespace.
 	NsXsi = "http://www.w3.org/2001/XMLSchema-instance"
 )
@@ -79,16 +82,25 @@ const (
 	ActionSignalResponse = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/SignalResponse"
 )
 
-// Signal codes for the Signal action.
-const (
-	// SignalTerminate terminates a command.
-	SignalTerminate = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate"
-)
-
 // Resource URIs for PowerShell remoting.
 const (
 	// ResourceURIPowerShell is the resource URI for PowerShell remoting sessions.
 	ResourceURIPowerShell = "http://schemas.microsoft.com/powershell/Microsoft.PowerShell"
+
+	// ResourceURIWinRS is the resource URI for Windows Remote Shell (cmd.exe) sessions.
+	ResourceURIWinRS = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd"
+)
+
+// Signal codes for the Signal action.
+const (
+	// SignalTerminate terminates a command.
+	SignalTerminate = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate"
+
+	// SignalCtrlC sends Ctrl+C to a command.
+	SignalCtrlC = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/ctrl_c"
+
+	// SignalCtrlBreak sends Ctrl+Break to a command.
+	SignalCtrlBreak = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/ctrl_break"
 )
 
 // WSMan Action URIs for Enumeration.
@@ -120,4 +132,34 @@ const (
 
 	// ActionConnectResponse is the response to Connect.
 	ActionConnectResponse = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/ConnectResponse"
+)
+
+// WSMan Action URIs for WS-Eventing.
+const (
+	// ActionSubscribe subscribes to an event source.
+	ActionSubscribe = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Subscribe"
+
+	// ActionSubscribeResponse is the response to Subscribe.
+	ActionSubscribeResponse = "http://schemas.xmlsoap.org/ws/2004/08/eventing/SubscribeResponse"
+
+	// ActionUnsubscribe cancels a subscription.
+	ActionUnsubscribe = "http://schemas.xmlsoap.org/ws/2004/08/eventing/Unsubscribe"
+
+	// ActionUnsubscribeResponse is the response to Unsubscribe.
+	ActionUnsubscribeResponse = "http://schemas.xmlsoap.org/ws/2004/08/eventing/UnsubscribeResponse"
+)
+
+// WSMan Action URIs for WS-Enumeration (Pull).
+const (
+	// ActionPull retrieves queued items (Enumeration/Eventing).
+	ActionPull = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull"
+
+	// ActionPullResponse is the response to Pull.
+	ActionPullResponse = "http://schemas.xmlsoap.org/ws/2004/09/enumeration/PullResponse"
+)
+
+// WSMan Delivery Modes.
+const (
+	// DeliveryModePull indicates pull-based event delivery.
+	DeliveryModePull = "http://schemas.dmtf.org/wbem/wsman/1/wsman/Pull"
 )

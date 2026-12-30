@@ -1,81 +1,133 @@
 package auth
 
 import (
+	"encoding/base64"
+	"encoding/binary"
+	"math"
 	"net/http"
+	"strings"
 	"testing"
 )
 
-func TestNTLMAuth_RoundTrip(t *testing.T) {
+func TestNTLMAuth_Name_WithCBT(t *testing.T) {
 	creds := Credentials{
-		Username: "user",
-		Password: "pass",
-		Domain:   "domain",
+		Username: testUsername,
+		Password: testPassword,
+		Domain:   testDomain,
 	}
 
+	// Test without CBT
 	auth := NewNTLMAuth(creds)
-	if auth.Name() != "NTLM" {
+	if auth.Name() != testNTLMScheme {
 		t.Errorf("Name() = %s; want NTLM", auth.Name())
 	}
 
-	// Mock the base transport (which corresponds to ntlmssp.Negotiator)
-	mockBase := &MockRoundTripper{
+	// Test with CBT enabled
+	authCBT := NewNTLMAuth(creds, WithCBT(true))
+	if authCBT.Name() != testNTLMScheme {
+		t.Errorf("Name() with CBT = %s; want NTLM", authCBT.Name())
+	}
+}
+
+func TestNTLMAuth_Transport_ReturnsRoundTripper(t *testing.T) {
+	creds := Credentials{
+		Username: testUsername,
+		Password: testPassword,
+	}
+
+	auth := NewNTLMAuth(creds)
+	base := &MockRoundTripper{
 		RoundTripFunc: func(req *http.Request) (*http.Response, error) {
-			// Verify that Basic auth header is set correctly
-			// Format: domain\user : pass
-			u, p, ok := req.BasicAuth()
-			if !ok {
-				t.Error("Basic auth not set on request passed to base transport")
-			}
-			expectedUser := "domain\\user"
-			if u != expectedUser {
-				t.Errorf("Username = %s; want %s", u, expectedUser)
-			}
-			if p != "pass" {
-				t.Errorf("Password = %s; want pass", p)
-			}
 			return &http.Response{StatusCode: 200}, nil
 		},
 	}
 
-	// We can't easily inject mockBase into auth.Transport() because it hardcodes ntlmssp.Negotiator.
-	// But auth.Transport(base) returns a wrapper that wraps ntlmssp.Negotiator{RoundTripper: base}.
-	// Wait, credentialsRoundTripper wraps ntlmssp.Negotiator.
-	// And ntlmssp.Negotiator calls its RoundTripper.
-	// So if we pass mockBase to Transport(), it ends up being the RoundTripper of ntlmssp.Negotiator.
-	// But credentialsRoundTripper logic is:
-	// 1. Sets Basic Auth on req.
-	// 2. Calls ntlmssp.Negotiator.RoundTrip(req).
-	// 3. ntlmssp.Negotiator consumes Basic Auth and does NTLM.
-	// 4. ntlmssp.Negotiator calls mockBase.RoundTrip(req) ONLY if NTLM handshake done?
-	// Or mocked base sees the REQUEST after ntlmssp processing?
-	//
-	// If ntlmssp.Negotiator is working, it strips Basic auth?
-	// Or does it pass it through?
-	//
-	// Actually, we want to test `credentialsRoundTripper` logic directly if possible.
-	// But it is unexported.
-	// However, `auth.Transport()` returns `http.RoundTripper` interface.
-	// We can inspect the returned object via reflection or just rely on integration behavior?
+	rt := auth.Transport(base)
+	if rt == nil {
+		t.Error("Transport() returned nil")
+	}
+}
 
-	// If we run `rt.RoundTrip(req)`, it goes:
-	// wrapper -> ntlmssp -> mockBase.
-	// We want to verifying wrapper sets Basic Auth.
-	// But ntlmssp consumes it.
+func TestNTLMAuth_WithCBT_Option(t *testing.T) {
+	creds := Credentials{}
 
-	// Alternative: Inspect structure of returned transport via unsafeprinter/reflection
-	// or assume code is correct if we can't mock ntlmssp.Negotiator struct itself (embedded value).
-
-	// However, since `ntlm_test.go` is in package `auth`, we CAN access `credentialsRoundTripper`!
-	// So we can instantiate it directly with a mock base that captures request!
-
-	wrapper := &credentialsRoundTripper{
-		creds: creds,
-		base:  mockBase, // Here we inject mockBase AS ntlmssp replacement!
+	// Default should have CBT disabled
+	auth := NewNTLMAuth(creds)
+	if auth.enableCBT {
+		t.Error("CBT should be disabled by default")
 	}
 
-	req, _ := http.NewRequest("GET", "http://example.com", nil)
-	_, err := wrapper.RoundTrip(req)
+	// With CBT enabled
+	authCBT := NewNTLMAuth(creds, WithCBT(true))
+	if !authCBT.enableCBT {
+		t.Error("CBT should be enabled when WithCBT(true) is passed")
+	}
+
+	// With CBT explicitly disabled
+	authNoCBT := NewNTLMAuth(creds, WithCBT(false))
+	if authNoCBT.enableCBT {
+		t.Error("CBT should be disabled when WithCBT(false) is passed")
+	}
+}
+
+func TestNTLMRequiresVerifiedHTTPS(t *testing.T) {
+	called := false
+	base := &MockRoundTripper{
+		RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			called = true
+			return &http.Response{StatusCode: http.StatusOK}, nil
+		},
+	}
+	rt := NewNTLMAuth(Credentials{Username: testUsername, Password: testPassword}).Transport(base)
+	req, _ := http.NewRequest("POST", "http://example.com", strings.NewReader(testSOAPRequest))
+	if _, err := rt.RoundTrip(req); err == nil || called {
+		t.Fatalf("plaintext NTLM was not rejected before sending: called=%t, err=%v", called, err)
+	}
+}
+
+func TestNTLMChallengeValidation(t *testing.T) {
+	challenge := make([]byte, 52)
+	copy(challenge, "NTLMSSP\x00")
+	binary.LittleEndian.PutUint32(challenge[8:], 2)
+	binary.LittleEndian.PutUint16(challenge[40:], 4)
+	binary.LittleEndian.PutUint32(challenge[44:], 48)
+	for _, raw := range [][]byte{nil, challenge[:8], challenge[:47], make([]byte, 48)} {
+		if _, err := parseNTLMChallenge(base64.StdEncoding.EncodeToString(raw)); err == nil {
+			t.Fatalf("accepted invalid header with %d bytes", len(raw))
+		}
+	}
+	parsed, err := parseNTLMChallenge(base64.StdEncoding.EncodeToString(challenge))
 	if err != nil {
-		t.Fatalf("RoundTrip failed: %v", err)
+		t.Fatal(err)
+	}
+	if err := validateNTLMTargetInfo(parsed, true); err != nil {
+		t.Fatal(err)
+	}
+	rt := &ntlmRoundTripper{enableCBT: true}
+	if _, err := rt.authenticateMessage(parsed, &http.Response{}, "fixture"); err == nil {
+		t.Fatal("channel binding without verified TLS")
+	}
+	if err := validateNTLMTargetInfo(parsed[:48], true); err == nil {
+		t.Fatal("accepted missing target fields")
+	}
+	parsed[48] = 7
+	if err := validateNTLMTargetInfo(parsed, false); err == nil {
+		t.Fatal("accepted invalid timestamp")
+	}
+}
+
+func TestNTLMResponseSizeIncludesBinding(t *testing.T) {
+	const length = math.MaxUint16 - 48
+	challenge := make([]byte, 48+length)
+	binary.LittleEndian.PutUint16(challenge[40:], length)
+	binary.LittleEndian.PutUint32(challenge[44:], 48)
+	// One opaque AV pair and a four-byte terminator.
+	binary.LittleEndian.PutUint16(challenge[48:], 1)
+	binary.LittleEndian.PutUint16(challenge[50:], length-8)
+	if err := validateNTLMTargetInfo(challenge, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNTLMTargetInfo(challenge, true); err == nil {
+		t.Fatal("accepted a response with no space for channel binding")
 	}
 }
